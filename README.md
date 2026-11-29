@@ -2,7 +2,9 @@
 
 https://github.com/user-attachments/assets/37b17d29-3ef8-4bc5-aa58-8df145cac30a
 
-GoLive is a full-duplex voice agent that listens while it speaks and responds when the caller interrupts. Built by Xiaocui Tech.
+GoLive is a full-duplex voice agent that listens while it speaks and responds when the caller interrupts.
+
+Built by Xiaocui Tech.
 
 [Download the full-resolution demo (MP4, 6 min 13 s)](https://github.com/chuanmingliu/full-duplex-go-live/raw/refs/heads/master/demos/duplex-video/full-call.mp4)
 
