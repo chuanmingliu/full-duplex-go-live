@@ -106,30 +106,44 @@ func TestListenerServiceKeepsSynthesisAndPlaybackSeparate(t *testing.T) {
 // candidate must stay silent through continuous voice and release in a pause
 // that is too short to close the caller's utterance.
 func TestListenerServiceReleasesInAnOpenUtterance(t *testing.T) {
-	cfg := testConfig()
-	cfg.Duplex.BackchannelAfterMS = 400
-	cfg.Duplex.Speculative = false
-	cfg.Duplex.SettledCloseMS = 0
-	cfg.VAD.MinSilenceMS = 650
-	rec := newCollector(cfg.ClientRate)
-	asr := mock.NewASR("我在说一件事情")
-	asr.MSPerRune = 50
-	e := New(Options{Cfg: cfg, ClientRate: cfg.ClientRate, Delegation: live.DelegationClient}, Deps{
-		ASR: asr, LLM: &listenerFixtureLLM{reply: "嗯。"}, TTS: mock.NewTTS(), Emit: rec.emit,
-	})
-	e.listenerConfig = tools.BackchannelService{Enabled: true, Prompt: "Acknowledge briefly."}
-	e.Start(context.Background())
-	t.Cleanup(e.Close)
-	stage := func(name string) bool {
-		return rec.find(func(x any) bool { v, ok := x.(live.BackchannelStageEvent); return ok && v.Stage == name }) != nil
-	}
-	speak(e, cfg.ClientRate, 900)
-	if !stage("audio_ready") || stage("playback_start") {
-		t.Fatalf("during continuous voice: ready=%v started=%v", stage("audio_ready"), stage("playback_start"))
-	}
-	pause(e, cfg.ClientRate, 160)
-	speak(e, cfg.ClientRate, 160)
-	if !stage("playback_start") || rec.count(live.ExtSpeechStopped) != 0 || rec.audioMS() == 0 {
-		t.Fatal("ready acknowledgment did not play while caller retained floor")
+	for _, tc := range []struct {
+		name             string
+		afterMS, everyMS int
+		wantPlayback     bool
+	}{
+		{"profile timing", 0, 0, false},
+		{"proactive listener", 1000, 3000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+
+			cfg := testConfig()
+			cfg.Duplex.BackchannelAfterMS = 2600
+			cfg.Duplex.BackchannelEveryMS = 4200
+			cfg.Duplex.Speculative = false
+			cfg.Duplex.SettledCloseMS = 0
+			cfg.VAD.MinSilenceMS = 650
+			rec := newCollector(cfg.ClientRate)
+			asr := mock.NewASR("我在说一件事情")
+			asr.MSPerRune = 50
+			e := New(Options{Cfg: cfg, ClientRate: cfg.ClientRate, Delegation: live.DelegationClient}, Deps{
+				ASR: asr, LLM: &listenerFixtureLLM{reply: "嗯。"}, TTS: mock.NewTTS(), Emit: rec.emit,
+			})
+			e.listenerConfig = tools.BackchannelService{Enabled: true, Prompt: "Acknowledge briefly.", AfterMS: tc.afterMS, EveryMS: tc.everyMS}
+			e.Start(context.Background())
+			t.Cleanup(e.Close)
+			stage := func(name string) bool {
+				return rec.find(func(x any) bool { v, ok := x.(live.BackchannelStageEvent); return ok && v.Stage == name }) != nil
+			}
+			speak(e, cfg.ClientRate, 1550)
+			if !stage("audio_ready") || stage("playback_start") {
+				t.Fatalf("during continuous voice: ready=%v started=%v", stage("audio_ready"), stage("playback_start"))
+			}
+			pause(e, cfg.ClientRate, 160)
+			speak(e, cfg.ClientRate, 160)
+			if stage("playback_start") != tc.wantPlayback || rec.count(live.ExtSpeechStopped) != 0 || (rec.audioMS() > 0) != tc.wantPlayback {
+				t.Fatal("ready acknowledgment did not play while caller retained floor")
+			}
+			t.Logf("caller voice 1550 ms, pause 160 ms, resumed voice 160 ms: playback=%v; caller turn still open", stage("playback_start"))
+		})
 	}
 }

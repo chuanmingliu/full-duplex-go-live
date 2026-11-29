@@ -220,18 +220,25 @@ type Engine struct {
 	hold          *floorHold
 	// turnBeforeUtterance is whatever was already being said when the current
 	// utterance opened. It is not a candidate for this utterance's origin.
-	turnBeforeUtterance *Turn
-	history             []provider.Message
-	instrMu             sync.RWMutex
-	instr               string
-	listenerConfig      tools.BackchannelService
-	listener            *listenerCandidate
-	listenerNext        time.Time
-	listenerTimer       *time.Timer
-	listenerClock       <-chan time.Time
-	outputMu            sync.Mutex
-	lastBC              time.Time
-	bcSeq               int
+	turnBeforeUtterance  *Turn
+	history              []provider.Message
+	instrMu              sync.RWMutex
+	instr                string
+	fillerConfig         tools.BackchannelService
+	filler               *fillerCandidate
+	fillerAttemptAt      time.Time
+	fillerWindow         time.Time
+	fillerAttempts       int
+	fillerUtterance      int64
+	listenerConfig       tools.BackchannelService
+	lastListenerAudioEnd time.Time // maintained by the engine loop after side-track PCM emission
+	listener             *listenerCandidate
+	listenerNext         time.Time
+	listenerTimer        *time.Timer
+	listenerClock        <-chan time.Time
+	outputMu             sync.Mutex
+	lastBC               time.Time
+	bcSeq                int
 	// lastAck and lastFiller keep a phrase from being chosen twice running.
 	lastAck    string
 	lastFiller string
@@ -368,13 +375,15 @@ type asrEvent struct {
 }
 
 type asrRun struct {
-	id            uint64
-	stream        provider.ASRStream
-	itemID        string
-	startMS       int64
-	endMS         int64
-	lastText      string
-	prefedSamples int
+	// A genuine ASR final may arrive before the opener quiet interval.
+	pendingFillerFinal string
+	id                 uint64
+	stream             provider.ASRStream
+	itemID             string
+	startMS            int64
+	endMS              int64
+	lastText           string
+	prefedSamples      int
 	// changedAt is when lastText last changed — changedAtMS the same moment
 	// on the detector's audio clock — and activeAtChange how much of the
 	// utterance had been voiced by then: together, how long the caller has
@@ -489,6 +498,20 @@ func New(opts Options, deps Deps) *Engine {
 		Paced:   opts.Cfg.Duplex.PlaybackPaced,
 		LeadMS:  opts.Cfg.Duplex.PlaybackLeadMS,
 	}, e.emitAudio)
+	e.player.emitOpener = func(item, source string, pcm []byte, at time.Time) {
+		e.outputMu.Lock()
+		defer e.outputMu.Unlock()
+		e.emitTrackedPCM(item, source, pcm, at)
+	}
+	e.player.onOpenerPlayback = func(seg Segment, stage string, at time.Time) {
+		id := seg.TurnID
+		version := 0
+		if seg.filler != nil {
+			id = seg.filler.id
+			version = seg.filler.version
+		}
+		e.deps.Emit(live.BackchannelStageEvent{Envelope: live.Envelope{Type: live.ExtBackchannelStage}, Role: "opener", Source: seg.openerSource, ItemID: id, TurnID: seg.TurnID, Stage: stage, AtMS: at.Sub(e.startAt).Milliseconds(), Text: seg.Text, ConfigVersion: version})
+	}
 	e.player.OnSpeaking(e.onSpeakingChanged)
 	e.player.OnTruncate(e.onTruncated)
 	e.player.OnTurnDone(e.onTurnDone)
@@ -533,6 +556,7 @@ func (e *Engine) Start(ctx context.Context) {
 		go e.refreshWorkingMemoryRecall()
 	}
 	e.loadListenerConfig()
+	e.loadFillerConfig()
 	e.setupTools()
 	e.loadOpeners()
 	e.startFocus(e.ctx)
@@ -739,6 +763,7 @@ func (e *Engine) SetMuted(muted bool, clientEventID string) {
 			e.vad.Reset()
 			e.userOpen = false
 			e.stopListener("muted")
+			e.discardFiller("muted")
 			e.patience = 0
 			e.hold = nil
 		}
@@ -795,6 +820,7 @@ func (e *Engine) loop() {
 	defer e.closeASR(true)
 	defer e.closeStandby()
 	defer e.stopListener("session_closed")
+	defer e.discardFiller("session_closed")
 
 	for {
 		select {
@@ -860,6 +886,8 @@ func (e *Engine) onAudio(pcm []byte) {
 	e.maybeSpeculate()
 	e.maybeSettle()
 	e.maybeCloseOnCallerQuiet()
+	e.maybeReleaseFinalOpener()
+	e.prepareFiller()
 	e.maybeOpenDuringPatience()
 	e.releaseListener()
 }
@@ -2180,7 +2208,7 @@ func (e *Engine) yieldFloor(bargeIn bool) {
 		// opener was cut and the next fragment got a fresh one — eight times
 		// on the 22:52 call of 10-25, which the owner heard as rushing.
 		e.log.Info("speak: the opener became a backchannel; the caller went on",
-			"turn", t.ID, "opener_ms", t.OpenedMS, "after_ms", time.Since(t.OpenedAt).Milliseconds())
+			"turn", t.ID, "opener_ms", t.openerDurationMS(e.opts.ClientRate), "after_ms", time.Since(t.OpenedAt).Milliseconds())
 		e.cancelBackend()
 		if pipe := e.speech.Load(); pipe != nil {
 			pipe.Abort()
@@ -2224,7 +2252,7 @@ func (e *Engine) resumedWithinOpener(t *Turn) bool {
 		sinceResume = 0
 	}
 	gap := time.Since(t.OpenedAt) - sinceResume
-	return gap < time.Duration(t.OpenedMS+openerBackchannelGraceMS)*time.Millisecond
+	return gap < time.Duration(t.openerDurationMS(e.opts.ClientRate)+openerBackchannelGraceMS)*time.Millisecond
 }
 
 // softInterrupt stops generating further sentences but lets the one already
@@ -2267,6 +2295,10 @@ func (e *Engine) emitAudio(itemID string, pcm []byte, playAt time.Time) {
 }
 
 func (e *Engine) emitPCM(itemID string, pcm []byte, playAt time.Time) {
+	e.emitTrackedPCM(itemID, "", pcm, playAt)
+}
+
+func (e *Engine) emitTrackedPCM(itemID, source string, pcm []byte, playAt time.Time) {
 	ms := audio.PCM16(e.opts.ClientRate).DurationMS(pcm)
 	e.outputMS.Add(int64(ms))
 
@@ -2275,11 +2307,12 @@ func (e *Engine) emitPCM(itemID string, pcm []byte, playAt time.Time) {
 		start = 0
 	}
 	e.deps.Emit(live.OutputAudioDelta{
-		Envelope: live.Envelope{Type: live.ServerOutputAudioDelta},
-		ItemID:   itemID,
-		StartMS:  start,
-		EndMS:    start + int64(ms),
-		PCM:      pcm,
+		Envelope:     live.Envelope{Type: live.ServerOutputAudioDelta},
+		ItemID:       itemID,
+		OpenerSource: source,
+		StartMS:      start,
+		EndMS:        start + int64(ms),
+		PCM:          pcm,
 	})
 }
 
@@ -2420,7 +2453,7 @@ func (e *Engine) emitMetrics(turn *Turn, totalMS int64, truncated bool) {
 		"readout_expected", turn.Readout != "",
 		"first_readout_present", !tm.FirstReadoutOut.IsZero(),
 		"first_readout_ms", ms(tm.FirstReadoutOut),
-		"opener_ms", turn.OpenedMS,
+		"opener_ms", turn.openerDurationMS(e.opts.ClientRate),
 		"end_silence_ms", ev.EndSilenceMS,
 		"asr_final_ms", ev.ASRFinalMS,
 		"turn_start_ms", ev.TurnStartMS,

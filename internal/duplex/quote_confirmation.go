@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/chuanmingliu/golive/internal/provider"
@@ -15,12 +16,15 @@ const quoteConfirmationInstructions = `本通话开启后续报价确认。已�
 const quoteRevisionSaved = `本次提交已登记，尚未计算。不要重复提交已登记的相同参数或已处理的 request_id。若主提示仍列有尚未登记的要求，先处理其余要求；否则直接依据 pending_revision 复述具体保障和选项，自然询问还有哪些保障需要调整，等待来电人的下一次发言。本轮已经完整问过就结束，不重复询问。不概括调整项数，不说正在计算。`
 
 type pendingQuoteRevision struct {
-	ID          string           `json:"revision_id"`
-	Config      map[string]any   `json:"config,omitempty"`
-	Configs     []map[string]any `json:"configs,omitempty"`
-	Memory      json.RawMessage  `json:"-"`
-	PlanVersion int              `json:"-"`
-	TurnID      string           `json:"-"`
+	NeedsMedical bool             `json:"needs_medical_scope_or_limit,omitempty"`
+	MedicalScope string           `json:"medical_scope,omitempty"`
+	ID           string           `json:"revision_id"`
+	Config       map[string]any   `json:"config,omitempty"`
+	Selection    map[string]any   `json:"selection,omitempty"`
+	Configs      []map[string]any `json:"configs,omitempty"`
+	Memory       json.RawMessage  `json:"-"`
+	PlanVersion  int              `json:"-"`
+	TurnID       string           `json:"-"`
 }
 
 func (e *Engine) confirmsQuoteRevisions() bool {
@@ -86,6 +90,10 @@ func (e *Engine) quoteConfirmationPrompt() string {
 		return ""
 	}
 	text := "\n【二次报价确认规则】" + quoteConfirmationInstructions
+	if priced := e.tools.lastPricedQuote; priced != nil {
+		raw, _ := json.Marshal(priced)
+		text += "\n【上次成功报价，只对应所列保障】" + string(raw)
+	}
 	if pending := e.tools.quoteRevision; pending != nil {
 		raw, _ := json.Marshal(pending)
 		text += "\n【待确认报价范围，尚未计算】" + string(raw)
@@ -119,8 +127,28 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 	// arguments to that caller selection. A model can otherwise pick a parent
 	// liability policy or omit one rider despite being routed to quote_total.
 	if e.hasQuotedSelection() {
-		if namesOnlyPairedRiders(turn.Transcript) {
+		text := NormalizePhrase(turn.Transcript)
+		if coverageLimitQuestion.MatchString(text) || holidaySubject.MatchString(text) {
+			return call, revisionReply("information_only", "这是保障咨询，待确认方案保持原样。回答保障问题，等待明确确认报价。", e.tools.quoteRevision)
+		}
+		if e.addingHolidayRider(turn.Transcript) {
+			if !e.offersHolidayRider() {
+				return call, revisionReply("unsupported_selection", "活动目录没有提供假日三者翻倍险。", e.tools.quoteRevision)
+			}
+			args.Config = map[string]any{holidayRider: true}
+			args.Configs, args.Action, args.ID, args.Resolved = nil, "", "", nil
+		}
+		if namesOnlyPairedRiders(turn.Transcript) && (e.tools.quoteRevision == nil || !e.tools.quoteRevision.NeedsMedical) {
 			return call, revisionReply("needs_limit", "先问清司机和乘客医保外用药要配哪个档位，收到具体额度后再登记。", e.tools.quoteRevision)
+		}
+		if limit := liabilityLimit(turn.Transcript); limit != "" && len(e.quoteSchema().Options["三者险"]) > 0 {
+			args.Config = map[string]any{"三者险": limit}
+			args.Configs, args.Action, args.ID = nil, "", ""
+			for _, request := range e.tools.unresolvedQuoteRequests {
+				if liabilityLimit(request.Text) != "" && !slices.Contains(args.Resolved, request.ID) {
+					args.Resolved = append(args.Resolved, request.ID)
+				}
+			}
 		}
 		if limit := e.pairedRiderLimit(turn.Transcript); limit != "" {
 			schema := e.quoteSchema()
@@ -128,6 +156,71 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 				return call, revisionReply("unsupported_selection", "当前报价目录没有同时提供司机和乘客医保外附加险。", e.tools.quoteRevision)
 			}
 			args.Config = pairedRiderConfig(limit)
+			// Recover a clearly named main-policy request retained during an interruption.
+			// Never resolve unrelated IDs or choose between conflicting limits.
+			var primary string
+			for _, request := range e.tools.unresolvedQuoteRequests {
+				value := liabilityLimit(request.Text)
+				if value == "" {
+					continue
+				}
+				if primary != "" && primary != value {
+					return call, revisionReply("unresolved_changes", "三者险有不同的待登记保额。请向来电人核对三者险保额和两项医保外档位，再登记完整方案。", e.tools.quoteRevision)
+				}
+				primary = value
+				if !slices.Contains(args.Resolved, request.ID) {
+					args.Resolved = append(args.Resolved, request.ID)
+				}
+			}
+			if primary != "" {
+				if !slices.Contains(schema.Options["三者险"], primary) {
+					return call, revisionReply("unsupported_selection", "请核对当前目录可选的三者险保额。", e.tools.quoteRevision)
+				}
+				args.Config["三者险"] = primary
+			}
+			args.Configs, args.Action, args.ID = nil, "", ""
+		}
+	}
+	openMedical := false
+
+	if e.hasQuotedSelection() {
+		if clear := e.partialQuoteChanges(turn.Transcript); clear != nil {
+			args.Config, args.Configs, args.Action, args.ID = clear, nil, "", ""
+			openMedical = true
+		} else if pending := e.tools.quoteRevision; pending != nil && pending.NeedsMedical && args.Action != "cancel" {
+			if text := NormalizePhrase(turn.Transcript); text == "医保外先不加" || text == "不加医保外" || text == "医保外不要了" {
+				pending.NeedsMedical = false
+				pending.MedicalScope = ""
+				e.tools.quoteRevisionSerial++
+				pending.ID = fmt.Sprintf("revision-%d", e.tools.quoteRevisionSerial)
+				pending.TurnID = turn.ID
+				return call, revisionReply("awaiting_confirmation", quoteRevisionSaved, pending)
+			}
+			scope, limit := medicalScopeAnswer(turn.Transcript, pending.MedicalScope)
+			if scope == "" || limit == "" {
+				if scope != "" && scope != pending.MedicalScope {
+					e.tools.quoteRevisionSerial++
+					pending.ID = fmt.Sprintf("revision-%d", e.tools.quoteRevisionSerial)
+					pending.MedicalScope = scope
+					pending.TurnID = turn.ID
+				}
+				note := medicalScopeQuestion
+				if pending.MedicalScope != "" {
+					note = "已记下医保外范围：" + pending.MedicalScope + "。只询问所选医保外的保额档位，不计算。"
+				}
+				return call, revisionReply("needs_medical_selection", note, pending)
+			}
+			names := map[string]string{"三者": thirdPartyMedical, "司机": driverMedical, "乘客": passengerMedical}
+			if scope == "司机乘客" {
+				args.Config = pairedRiderConfig(limit)
+			} else {
+				args.Config = map[string]any{names[scope]: limit}
+			}
+			for name := range args.Config {
+				if !slices.Contains(e.quoteSchema().Options[name], limit) {
+					return call, revisionReply("unsupported_selection", "请按活动目录核对医保外可选档位。", pending)
+				}
+			}
 			args.Configs, args.Action, args.ID = nil, "", ""
 		}
 	}
@@ -212,18 +305,23 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 			unchanged = false
 		}
 	}
-	if unchanged {
+	if unchanged && !openMedical && (pending == nil || !pending.NeedsMedical) {
 		e.reconcileQuoteRequests(turn, args.Resolved)
 		if len(e.tools.unresolvedQuoteRequests) > 0 {
 			return call, revisionReply("unresolved_changes", "当前参数没有处理全部被打断的要求，请继续核对完整范围。", pending)
 		}
-		if pending == nil && len(args.Resolved) == 0 {
+		if pending == nil && len(args.Resolved) == 0 && !e.addingHolidayRider(turn.Transcript) {
 			return call, ""
 		}
 		e.tools.quoteRevision = nil
 		return call, revisionReply("unchanged", "调整后的保障与当前已确认方案相同，使用现有有效报价；不要再说正在计算。", nil)
 	}
 	reply := e.stageQuoteRequest(turn, changes, nil, memory)
+	e.tools.quoteRevision.NeedsMedical = openMedical
+	e.tools.quoteRevision.MedicalScope = ""
+	if openMedical {
+		reply = revisionReply("needs_medical_selection", medicalScopeQuestion, e.tools.quoteRevision)
+	}
 	e.reconcileQuoteRequests(turn, args.Resolved)
 	return call, reply
 }
@@ -249,6 +347,20 @@ func (e *Engine) stageQuoteRequest(turn *Turn, config map[string]any, configs []
 	}
 	e.tools.quoteRevisionSerial++
 	pending = &pendingQuoteRevision{ID: fmt.Sprintf("revision-%d", e.tools.quoteRevisionSerial), Config: config, Configs: configs, Memory: append(json.RawMessage(nil), memory...), PlanVersion: e.quotePlanVersion("quote_total"), TurnID: turn.ID}
+	if len(config) > 0 {
+		var base struct {
+			Quote map[string]any `json:"quote"`
+		}
+		_ = json.Unmarshal(memory, &base)
+		if base.Quote == nil {
+			base.Quote = make(map[string]any)
+		}
+		e.quoteSchema().Normalize(base.Quote)
+		for coverage, option := range config {
+			base.Quote[coverage] = option
+		}
+		pending.Selection = base.Quote
+	}
 	e.tools.quoteRevision = pending
 	if delivery := e.currentQuoteDelivery(); delivery != nil {
 		delivery.status = "paused"
@@ -292,7 +404,7 @@ func (e *Engine) resolveQuoteRevision(turn *Turn, call provider.ToolCall, action
 	if !e.quoteRevisionCurrent(pending, memory) {
 		return call, revisionReply("expired", "报价依据已经改变。保留的待确认改动在 pending_revision 中，请按 config 或 configs 重新登记并确认。", pending)
 	}
-	args := map[string]any{"config": pending.Config}
+	args := map[string]any{"config": pending.Selection}
 	if len(pending.Configs) > 0 {
 		args = map[string]any{"configs": pending.Configs}
 	}

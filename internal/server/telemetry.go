@@ -353,7 +353,7 @@ func (t *telSession) observe(event any, cfg config.Config) {
 		turn := t.turn
 		t.mu.Unlock()
 		t.emit("backchannel", ev.Stage, "backchannel."+ev.Stage, "backchannel", turn, map[string]any{
-			"item_id": ev.ItemID, "at_ms": ev.AtMS, "reason": ev.Reason, "config_version": ev.ConfigVersion,
+			"item_id": ev.ItemID, "role": ev.Role, "source": ev.Source, "turn_id": ev.TurnID, "at_ms": ev.AtMS, "reason": ev.Reason, "config_version": ev.ConfigVersion,
 		})
 	case live.OutputAudioDelta:
 		if duplex.IsBackchannel(ev.ItemID) {

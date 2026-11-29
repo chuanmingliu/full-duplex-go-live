@@ -521,6 +521,7 @@
 
   // ----- configs -----
   var CONFIG_HELP = {
+    'filler-service': 'Generate a short opener while listening, then play it when the caller finishes. Edit prompt to guide the wording. If the opener is late or unavailable, the call uses its usual template.',
     'backchannel-service': 'Brief acknowledgments are enabled by default while the caller is speaking. Set enabled to false to turn them off. Edit prompt to guide the wording and when to choose SILENCE. Each new call reads the saved version and uses a separate synthesis track.',
     'transcript-labels': 'Edit the labeling prompt and dimensions. Each dimension has a key, description, group (labels, user or vehicle) and type (string, number, boolean or enum). Give enum dimensions a list of options.',
     'quote-rules': 'Placeholder rules for a quote when no business service is configured: coverages with base premiums, discounts, a simulated delay. See internal/crm/quote.go.',

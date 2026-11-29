@@ -72,7 +72,7 @@ func (e *Engine) stopListener(reason string) {
 }
 
 func (e *Engine) listenerUnavailable(c *listenerCandidate) string {
-	if !e.userOpen || e.muted {
+	if !e.userOpen || e.muted || e.waitingForCallerCue() {
 		return "caller_finished"
 	}
 	if e.speaking.Load() {
@@ -87,6 +87,14 @@ func (e *Engine) listenerUnavailable(c *listenerCandidate) string {
 	return ""
 }
 
+func (e *Engine) listenerInterval() time.Duration {
+	ms := e.listenerConfig.EveryMS
+	if ms == 0 {
+		ms = e.opts.Cfg.Duplex.BackchannelEveryMS
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (e *Engine) prepareListener() {
 	if c := e.listener; c != nil {
 		if reason := e.listenerUnavailable(c); reason != "" {
@@ -94,7 +102,7 @@ func (e *Engine) prepareListener() {
 		}
 		return
 	}
-	if !e.userOpen || e.muted || e.speaking.Load() || e.asrRun == nil || e.deps.LLM == nil || e.deps.TTS == nil || time.Now().Before(e.listenerNext) {
+	if !e.userOpen || e.muted || e.waitingForCallerCue() || e.speaking.Load() || e.asrRun == nil || e.deps.LLM == nil || e.deps.TTS == nil || time.Now().Before(e.listenerNext) {
 		return
 	}
 	words := strings.TrimSpace(pauseWords(e.asrRun))
@@ -105,7 +113,7 @@ func (e *Engine) prepareListener() {
 	e.bcSeq++
 	c := &listenerCandidate{id: fmt.Sprintf("bc_ai_%d", e.bcSeq), hypothesis: NormalizePhrase(words), cancel: cancel, expires: time.Now().Add(5 * time.Second)}
 	e.listener = c
-	e.listenerNext = time.Now().Add(time.Duration(e.opts.Cfg.Duplex.BackchannelEveryMS) * time.Millisecond)
+	e.listenerNext = time.Now().Add(e.listenerInterval())
 	messages := []provider.Message{{Role: provider.RoleSystem, Content: e.listenerConfig.Prompt}}
 	for _, m := range e.history[max(0, len(e.history)-8):] {
 		if (m.Role == provider.RoleUser || m.Role == provider.RoleAssistant) && m.Content != "" {
@@ -128,6 +136,26 @@ func (e *Engine) generateListener(ctx context.Context, c *listenerCandidate, req
 		})
 	}
 	fail := func(reason string) { post(func() { e.stopListener(reason) }) }
+	e.streamSidePhrase(ctx, req, true, func(stage, text string, at time.Time) {
+		post(func() {
+			if stage == "words_ready" || stage == "audio_fallback" {
+				c.text = text
+			}
+			e.listenerEvent(c, stage, text, "", at)
+		})
+	}, func(frame []byte, at time.Time) {
+		post(func() {
+			c.pcm = append(c.pcm, frame...)
+			if !c.ready {
+				c.ready = true
+				e.listenerEvent(c, "audio_ready", "", "", at)
+			}
+			e.releaseListener()
+		})
+	}, func() { post(func() { c.finished = true }) }, fail)
+}
+
+func (e *Engine) streamSidePhrase(ctx context.Context, req provider.LLMRequest, listener bool, observe func(string, string, time.Time), consume func([]byte, time.Time), complete func(), fail func(string)) {
 	modelCtx, stopModel := context.WithCancel(ctx)
 	defer stopModel()
 	deltas, err := e.deps.LLM.Stream(modelCtx, req)
@@ -161,7 +189,7 @@ readWords:
 			}
 			text := words.String()
 			at := time.Now()
-			post(func() { e.listenerEvent(c, "words_delta", text, "", at) })
+			observe("words_delta", text, at)
 			if complete || strings.HasSuffix(strings.TrimSpace(text), "。") || strings.HasSuffix(strings.TrimSpace(text), ".") {
 				break readWords
 			}
@@ -174,7 +202,39 @@ readWords:
 		return
 	}
 	at := time.Now()
-	post(func() { c.text = text; e.listenerEvent(c, "words_ready", text, "", at) })
+	observe("words_ready", text, at)
+	useCached := func(phrase, stage string) bool {
+		if !listener || !e.opts.Cfg.Duplex.PhraseCache || ctx.Err() != nil {
+			return false
+		}
+		key := e.phraseKey(phrase)
+		for _, standard := range listenerPhrases {
+			if NormalizePhrase(standard) == NormalizePhrase(phrase) {
+				key.Text = standard
+				break
+			}
+		}
+		cached, ok := Phrases().Get(key)
+		if !ok {
+			return false
+		}
+		pcm, err := audio.ResamplePCM16(cached.PCM, cached.Rate, e.opts.ClientRate)
+		if err != nil || len(pcm) == 0 || len(pcm) > audio.PCM16(e.opts.ClientRate).BytesForMS(2500) {
+			return false
+		}
+		observe(stage, phrase, time.Now())
+		consume(audio.TrimLeadingSilence(pcm, e.opts.ClientRate, -45, 10), time.Now())
+		complete()
+		return true
+	}
+	if useCached(text, "audio_cache_hit") {
+		return
+	}
+	unavailable := func() {
+		if !useCached("嗯嗯", "audio_fallback") {
+			fail("tts_unavailable")
+		}
+	}
 	var chunks <-chan provider.TTSChunk
 	var rate int
 	opts := e.synthesisOptions()
@@ -190,7 +250,7 @@ readWords:
 		}
 		stream, openErr := tts.Open(ctx, opts)
 		if openErr != nil {
-			fail("tts_unavailable")
+			unavailable()
 			return
 		}
 		defer stream.Close()
@@ -198,7 +258,7 @@ readWords:
 		rate = stream.SampleRate()
 	}
 	if err != nil || chunks == nil {
-		fail("tts_unavailable")
+		unavailable()
 		return
 	}
 	total := 0
@@ -212,7 +272,7 @@ readWords:
 				if total == 0 {
 					fail("empty_audio")
 				} else {
-					post(func() { c.finished = true })
+					complete()
 				}
 				return
 			}
@@ -235,14 +295,7 @@ readWords:
 			}
 			frame := append([]byte(nil), pcm...)
 			at := time.Now()
-			post(func() {
-				c.pcm = append(c.pcm, frame...)
-				if !c.ready {
-					c.ready = true
-					e.listenerEvent(c, "audio_ready", "", "", at)
-				}
-				e.releaseListener()
-			})
+			consume(frame, at)
 		}
 	}
 }
@@ -258,8 +311,12 @@ func (e *Engine) releaseListener() {
 		e.stopListener(reason)
 		return
 	}
+	afterMS := e.listenerConfig.AfterMS
+	if afterMS == 0 {
+		afterMS = e.opts.Cfg.Duplex.BackchannelAfterMS
+	}
 	pause := e.vad.TrailingSilenceMS()
-	if !c.ready || pause < 60 || pause > 220 || time.Since(e.userSince) < time.Duration(e.opts.Cfg.Duplex.BackchannelAfterMS)*time.Millisecond {
+	if !c.ready || pause < 60 || pause > 220 || time.Since(e.userSince) < time.Duration(afterMS)*time.Millisecond {
 		return
 	}
 	c.released = true
@@ -280,6 +337,10 @@ func (e *Engine) playListenerFrame() {
 		e.stopListener(reason)
 		return
 	}
+	if c.played && e.vad.TrailingSilenceMS() == 0 {
+		e.stopListener("caller_resumed")
+		return
+	}
 	if len(c.pcm) == 0 && c.finished {
 		e.stopListener("completed")
 		return
@@ -298,10 +359,11 @@ func (e *Engine) playListenerFrame() {
 			e.listenerEvent(c, "playback_start", c.text, "", now)
 			e.onSegmentHeard(c.id, c.text, now)
 			e.deps.Emit(live.BackchannelEvent{Envelope: live.Envelope{Type: live.ExtBackchannel}, Kind: live.BackchannelAck, Text: c.text})
-			e.listenerNext = now.Add(time.Duration(e.opts.Cfg.Duplex.BackchannelEveryMS) * time.Millisecond)
+			e.listenerNext = now.Add(e.listenerInterval())
 		}
 		e.emitPCM(c.id, c.pcm[:n], now)
 		c.end = now.Add(time.Duration(n) * time.Second / time.Duration(2*e.opts.ClientRate))
+		e.lastListenerAudioEnd = c.end
 		c.pcm = c.pcm[n:]
 		e.outputMu.Unlock()
 	}

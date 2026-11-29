@@ -233,6 +233,12 @@ func Open(cfg Config) (*Service, error) {
 			return nil, err
 		}
 	}
+	if _, err := s.configs.Get(tools.FillerServiceName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.FillerServiceName, []byte(tools.DefaultFillerService), "Turn opener prompt and enable switch", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
 	if _, err := s.configs.Get(tools.OpenersName, 0); errors.Is(err, ErrNotFound) {
 		if _, err := s.configs.Save(tools.OpenersName, []byte(tools.DefaultOpeners), "openers by scenario: what the assistant says at the pause, keyed by the caller's words", "crm"); err != nil {
 			return nil, err
@@ -783,13 +789,13 @@ func renderFailure(err error) error {
 // config's phrases into its phrase cache, presenting this service's own
 // token (golive holds it as tools_token_file). The answer is golive's, or
 // why it was not asked.
-func (s *Service) cachePhrases(ctx context.Context) map[string]any {
+func (s *Service) cachePhrases(ctx context.Context, includeProfile bool) map[string]any {
 	if s.cfg.GoliveURL == "" {
 		return map[string]any{"ok": false, "error": "no golive url configured"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	body, _ := json.Marshal(map[string]any{"openers": true})
+	body, _ := json.Marshal(map[string]any{"openers": true, "include_profile_openers": includeProfile})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.GoliveURL, "/")+"/v1/phrases", bytes.NewReader(body))
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -1035,7 +1041,7 @@ func (s *Service) Handler() http.Handler {
 				return fail(http.StatusBadRequest, "%v", err)
 			}
 		}
-		if r.PathValue("name") == tools.BackchannelServiceName {
+		if r.PathValue("name") == tools.BackchannelServiceName || r.PathValue("name") == tools.FillerServiceName {
 			if _, err := tools.ParseBackchannelService(raw); err != nil {
 				return fail(http.StatusBadRequest, "%v", err)
 			}
@@ -1080,11 +1086,16 @@ func (s *Service) Handler() http.Handler {
 		}
 		s.log.Info("crm: config saved", "config", v.Name, "version", v.Version, "sha", v.SHA, "by", who(r))
 		out := map[string]any{"config": v}
-		if v.Name == tools.OpenersName {
+		warmFiller := false
+		if v.Name == tools.FillerServiceName {
+			cfg, _ := tools.ParseBackchannelService(v.Body)
+			warmFiller = cfg.Enabled
+		}
+		if v.Name == tools.OpenersName || warmFiller {
 			// The owner clicked save: the phrases are synthesized into
 			// golive's cache now, so the next turn that fits a scenario opens
 			// with one at the pause (the owner, 11:27 on 10-27).
-			out["cached"] = s.cachePhrases(r.Context())
+			out["cached"] = s.cachePhrases(r.Context(), warmFiller)
 		}
 		writeJSON(w, http.StatusOK, out)
 		return nil

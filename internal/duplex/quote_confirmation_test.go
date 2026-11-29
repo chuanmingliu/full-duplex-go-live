@@ -322,3 +322,30 @@ func TestQuoteStageReplyDescribesCompletedAction(t *testing.T) {
 		t.Fatal("staging success must describe the saved action instead of restarting the procedure", reply)
 	}
 }
+
+func TestConfirmedDraftCarriesBothRidersIntoSecondPriceRequest(t *testing.T) {
+	e := confirmationEngine()
+	stage := func(id, text, args string) {
+		t.Helper()
+		_, response := e.prepareQuoteRevision(&Turn{ID: id, Transcript: text}, revisionCall(args))
+		if !strings.Contains(response, "awaiting_confirmation") {
+			t.Fatal(response)
+		}
+	}
+	confirm := func(id, limit string) {
+		t.Helper()
+		call, reply := e.prepareQuoteRevision(&Turn{ID: id, Transcript: "确认报价"}, revisionCall(confirmationArgs(e.tools.quoteRevision.ID, "confirm")))
+		var args struct{ Config map[string]any }
+		if reply != "" || json.Unmarshal([]byte(call.Arguments), &args) != nil || args.Config["三者险"] != limit || args.Config[driverMedical] != "20万" || args.Config[passengerMedical] != "20万" || args.Config["车损险"] != true {
+			t.Fatalf("%s: %s %s", id, reply, call.Arguments)
+		}
+		if err := e.applyQuoteRevision(call); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage("one", "三者险400万", `{"config":{"三者险":"400万"}}`)
+	stage("two", "附加险各二十万", `{"config":{"医保外用药责任险-司机":"20万","医保外用药责任险-乘客":"20万"}}`)
+	confirm("three", "400万")
+	stage("four", "只改三者到300万", `{"config":{"三者险":"300万"}}`)
+	confirm("five", "300万")
+}

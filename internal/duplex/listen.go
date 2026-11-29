@@ -432,7 +432,11 @@ func (e *Engine) onASREvent(ev asrEvent) {
 // dropped as soon as there are any — the same rule as for any other guess.
 func (e *Engine) maybeEarlyFinal() {
 	d := e.opts.Cfg.Duplex
-	if d.EarlyFinalMS <= 0 || !e.opts.Speculative || e.deps.ASR == nil {
+	wait := d.EarlyFinalMS
+	if e.fillerConfig.Enabled && d.FillerEarlyReleaseMS > 0 && (wait <= 0 || d.FillerEarlyReleaseMS < wait) {
+		wait = d.FillerEarlyReleaseMS
+	}
+	if wait <= 0 || !e.opts.Speculative || e.deps.ASR == nil {
 		return
 	}
 	// Not held back while an interruption is being weighed. That weighing
@@ -447,7 +451,7 @@ func (e *Engine) maybeEarlyFinal() {
 	if run == nil || run.sendDone || run.ended {
 		return
 	}
-	pauseMS := d.EarlyFinalMS
+	pauseMS := wait
 	assisted := false
 	if pauseMS > 40 && e.detectorMayAssist(run) {
 		pauseMS = 40
@@ -512,7 +516,7 @@ func (e *Engine) onEarlyRunEvent(run *asrRun, ev asrEvent) {
 	e.earlyRun = nil
 	run.finalSeen = true
 	_ = run.stream.Close()
-	e.onEarlyFinal(run, text)
+	e.onEarlyFinal(run, text, ev.res.Final && ev.res.Err == nil && !ev.done && strings.TrimSpace(ev.res.Text) != "")
 }
 
 // expireEarlyFinal gives up on an early final that is not coming.
@@ -526,12 +530,12 @@ func (e *Engine) expireEarlyFinal() {
 	e.earlyRun = nil
 	run.finalSeen = true
 	_ = run.stream.Close()
-	e.onEarlyFinal(run, run.lastText)
+	e.onEarlyFinal(run, run.lastText, false)
 }
 
 // onEarlyFinal settles the words up to the pause and, if the pause is still
 // running, begins the answer on them.
-func (e *Engine) onEarlyFinal(run *asrRun, text string) {
+func (e *Engine) onEarlyFinal(run *asrRun, text string, recognized bool) {
 	cur := e.asrRun
 	if cur == nil || !cur.continuation || cur.finalSeen {
 		return // the utterance has been concluded without it
@@ -573,6 +577,30 @@ func (e *Engine) onEarlyFinal(run *asrRun, text string) {
 		return // they are talking again; what they say decides the rest
 	}
 	e.speculateOnFinal(full)
+	if recognized && e.fillerConfig.Enabled && e.opts.Cfg.Duplex.FillerEarlyReleaseMS > 0 && fillerThoughtComplete(full) {
+		cur.pendingFillerFinal = full
+		e.maybeReleaseFinalOpener()
+	}
+}
+
+func (e *Engine) maybeReleaseFinalOpener() {
+	cur := e.asrRun
+	if cur == nil || cur.pendingFillerFinal == "" {
+		return
+	}
+	if !e.userOpen || cur.raw != "" || cur.sendDone || e.vad.ActiveMS() > cur.activeAtOpen ||
+		e.hold != nil || e.muted || e.ignoring() || e.hangingUp() {
+		cur.pendingFillerFinal = ""
+		return
+	}
+	if e.vad.TrailingSilenceMS() < float64(e.opts.Cfg.Duplex.FillerEarlyReleaseMS) {
+		return
+	}
+	text := cur.pendingFillerFinal
+	cur.pendingFillerFinal = ""
+	if turn := e.liveSpeculation(); turn != nil && sameWords(turn.Transcript, text) {
+		e.sayOpenerAtPause(turn, true)
+	}
 }
 
 // speculateOnFinal begins the answer on words the recognizer has finished
@@ -1135,7 +1163,7 @@ func (e *Engine) abandonSpeculation(reason string) {
 				pipe.Abort()
 			}
 			e.skipOpenerUntil = time.Now().Add(openerSkipAfterBackchannel)
-			e.log.Info("speak: the opener became a backchannel; the caller went on", "turn", spec.ID, "opener_ms", spec.OpenedMS, "reason", reason)
+			e.log.Info("speak: the opener became a backchannel; the caller went on", "turn", spec.ID, "opener_ms", spec.openerDurationMS(e.opts.ClientRate), "reason", reason)
 		} else {
 			e.abortSpeech()
 		}
@@ -1324,11 +1352,20 @@ const openerContinuationMS = 1000
 // same words (Turn.Opened). Loop goroutine, before the turn is committed, so
 // the pipe's first segment — held until the commit — queues behind it.
 func (e *Engine) sayOpener(turn *Turn) {
+	e.sayOpenerAtPause(turn, false)
+}
+
+func (e *Engine) sayOpenerAtPause(turn *Turn, early bool) {
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || len(d.OpenerPhrases) == 0 || turn == nil || turn.Scripted || e.hangingUp() {
+	if ((!d.Opener || len(d.OpenerPhrases) == 0) && !e.fillerConfig.Enabled) || turn == nil || turn.Scripted || e.hangingUp() {
 		return
 	}
 	if turn.Opened != "" || !turn.Timings().FirstAudio.IsZero() {
+		return
+	}
+	if e.fillerConfig.Enabled && (turn.openerCoveredByListener || (e.lastListenerAudioEnd.After(e.userSince) && time.Since(e.lastListenerAudioEnd) < 350*time.Millisecond)) {
+		turn.openerCoveredByListener = true
+		e.discardFiller("recent_ai_backchannel_playback")
 		return
 	}
 	if !e.player.FreeForOpener() {
@@ -1357,18 +1394,31 @@ func (e *Engine) sayOpener(turn *Turn) {
 		}
 		e.log.Debug("speak: a fragment after a backchannel opens with a phrase of another kind", "turn", turn.ID, "voiced_ms", e.lastActiveMS, "opener", phrase)
 	}
+	if e.fillerConfig.Enabled && !fragment && e.useFiller(turn, early) {
+		return
+	}
 	if phrase == "" {
 		phrase = e.planOpener(turn)
 	}
 	if phrase == "" {
 		return
 	}
-	e.attachTalkerOpener(turn)
-	generated, prepared, generatedOK := e.takeTalkerOpener(turn, fragment)
-	cached, ok := Phrases().Get(e.phraseKey(phrase))
-	if generatedOK {
-		phrase, cached, ok = generated, prepared, true
-		turn.OpenerPlanned = generated
+	key := e.phraseKey(phrase)
+	cached, ok := Phrases().Get(key)
+	if !ok && e.fillerConfig.Enabled {
+		// Startup primes the profile rate. A phone or simulator can negotiate a
+		// different rate; the normal playback path below resamples the same voice.
+		key.Rate = SynthesisRate(e.opts.Cfg, e.opts.Cfg.ClientRate)
+		cached, ok = Phrases().Get(key)
+	}
+	source := "template"
+	if !e.fillerConfig.Enabled {
+		e.attachTalkerOpener(turn)
+		if generated, prepared, ready := e.takeTalkerOpener(turn, fragment); ready {
+			phrase, cached, ok = generated, prepared, true
+			turn.OpenerPlanned = generated
+			source = "talker"
+		}
 	}
 	if !ok {
 		e.log.Debug("speak: no opener in the cache yet", "text", phrase)
@@ -1411,17 +1461,13 @@ func (e *Engine) sayOpener(turn *Turn) {
 	seg := Segment{Gen: turn.Generation, TurnID: turn.ID, owner: turn, Revision: turn.Revision}
 	begin, body, mark := seg, seg, seg
 	begin.Kind, begin.Text = SegBegin, phrase
-	body.Kind, body.PCM = SegAudio, pcm
+	body.Kind, body.PCM, body.openerSource, body.Text = SegAudio, pcm, source, phrase
 	mark.Kind, mark.Text = SegMark, phrase
 	e.player.Enqueue(begin)
 	turn.MarkFirstAudio()
 	e.player.Enqueue(body)
 	e.player.Enqueue(mark)
 	turn.AppendResponse(phrase)
-	source := "preset"
-	if generatedOK {
-		source = "talker"
-	}
 	e.log.Debug("speak: opened the answer from the phrase cache at the pause", "source", source, "turn", turn.ID, "text", phrase,
 		"audio_ms", int(audio.PCM16(e.opts.ClientRate).DurationMS(pcm)), "lead_ms", leadMS)
 }
@@ -1448,7 +1494,7 @@ func (e *Engine) planFragmentOpener(turn *Turn) string {
 	}
 	question := endpoint.ReadsAsQuestion(turn.Transcript)
 	pool := d.OpenerPhrases
-	if sc := e.openers.Match(turn.Transcript, question); sc != nil {
+	if sc := e.openers.Match(turn.Transcript, question); sc != nil && !(sc.ID == "price" && coverageLimitQuestion.MatchString(NormalizePhrase(turn.Transcript))) {
 		pool = sc.Phrases
 	}
 	var fresh, any []string
@@ -1492,7 +1538,10 @@ func (e *Engine) planFragmentOpener(turn *Turn) string {
 // pool with generic candidates; it is not a strict three-turn exclusion.
 func (e *Engine) planOpener(turn *Turn) string {
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || turn == nil || turn.OpenerPlanned != "" {
+	if turn == nil {
+		return ""
+	}
+	if (!d.Opener && !e.fillerConfig.Enabled) || turn.OpenerPlanned != "" {
 		return turn.OpenerPlanned
 	}
 	question := endpoint.ReadsAsQuestion(turn.Transcript)
@@ -1505,7 +1554,7 @@ func (e *Engine) planOpener(turn *Turn) string {
 	// idea at the cache's latency (tools/openers.go).
 	scenario := ""
 	generic := pool
-	if sc := e.openers.Match(turn.Transcript, question); sc != nil {
+	if sc := e.openers.Match(turn.Transcript, question); sc != nil && !(sc.ID == "price" && coverageLimitQuestion.MatchString(NormalizePhrase(turn.Transcript))) {
 		pool, scenario = sc.Phrases, sc.ID
 	}
 	// The least recently selected phrase of the pool, never the one selected
@@ -1612,7 +1661,7 @@ func openerNote(phrase string) string {
 // 600 ms patience waits; this takes the opener's length off them.
 func (e *Engine) maybeOpenDuringPatience() {
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || e.patience <= 0 || !e.userOpen {
+	if e.fillerConfig.Enabled || !d.Opener || e.patience <= 0 || !e.userOpen {
 		return
 	}
 	spec := e.liveSpeculation()

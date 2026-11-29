@@ -106,7 +106,7 @@ func (e *Engine) affirmedPairedRiders(text string, p *pendingQuoteRevision) bool
 		return false
 	}
 	limit, ok := p.Config[driverMedical].(string)
-	if !ok || p.Config[passengerMedical] != limit {
+	if len(p.Config) != 2 || !ok || p.Config[passengerMedical] != limit {
 		return false
 	}
 	for i := len(e.history) - 1; i >= 0; i-- {

@@ -50,6 +50,9 @@ type toolState struct {
 	quoteRevisionSerial     int
 	confirmedRevision       string
 	quotedSelection         bool
+	lastPricedQuote         *pricedQuote
+	quoteTaskID             string
+	quoteTaskRevision       int
 	quoteBrief              *tools.QuoteBrief
 	// tasks are the async tool calls in flight, by task id; latest is the
 	// newest per tool, which supersedes older ones of the same tool.
@@ -887,7 +890,7 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		return fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error()), "", nil
 	}
 	snap, ver := e.memorySnapshot()
-	if r, ok := ts.recent[t.Name]; ok && r.ver == ver && r.args == c.Arguments && time.Since(r.at) < repeatWindow {
+	if r, ok := ts.recent[t.Name]; ok && r.ver == ver && r.args == c.Arguments && (t.Name != "quote_total" || !e.confirmsQuoteRevisions() || ts.quoteTaskRevision == ts.quoteRevisionSerial) && time.Since(r.at) < repeatWindow {
 		coalesced := e.noteCoalescedTask(r.id, job.turn)
 		e.log.Info("tools: a repeated call was folded into the previous one", "tool", t.Name, "task", r.id, "memory_version", ver)
 		return fmt.Sprintf(`{"status":"running","task_id":%q,"note":"同一请求已在处理中，结果出来后会自动通知你；不要重复调用"}`, r.id), "", coalesced
@@ -910,6 +913,10 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 	task := ts.pool.Submit(e.ctx, t, req, func(task *tools.Task) {
 		e.post(func() { e.onTaskDone(task) })
 	})
+	if t.Name == "quote_total" && e.confirmsQuoteRevisions() {
+		ts.quoteTaskID = task.ID
+		ts.quoteTaskRevision = ts.quoteRevisionSerial
+	}
 	ts.tasks[task.ID] = task
 	ts.latest[t.Name] = task.ID
 	if speechEnd := job.turn.Timings().SpeechEndAt; !speechEnd.IsZero() {
@@ -936,6 +943,12 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		return fmt.Sprintf(`{"status":"running","task_id":%q,"eta_s":%d,"note":"客户已确认报价范围，现在才开始计算。比较只计算备选方案，不改变已选方案。结合刚确认的内容简短自然回应一次，变换表达，避免重复上一句等待话术；不要再次询问是否调整，不编造金额。结果稍后自动通知。"}`, task.ID, eta), task.ID, nil
 	}
 	return fmt.Sprintf(`{"status":"running","task_id":%q,"eta_s":%d,"note":"任务已在后台计算，结果出来后会自动通知你；请先告诉用户稍等，并继续回答用户的其他问题"}`, task.ID, eta), task.ID, nil
+}
+
+type pricedQuote struct {
+	Selection map[string]any `json:"selection"`
+	Total     *float64       `json:"total"`
+	Currency  string         `json:"currency,omitempty"`
 }
 
 type recentCall struct {
@@ -973,6 +986,9 @@ func (e *Engine) onTaskDone(task *tools.Task) {
 	// show a quotation's steps: a need (which fields), a quote (total,
 	// lines, skipped) or an error. Never the person's answers.
 	e.log.Info("tools: task result", append([]any{"tool", task.Tool.Name, "task", task.ID}, resultShape(task.Result)...)...)
+	if task.Tool.Name == "quote_total" && e.confirmsQuoteRevisions() && ts.recent[task.Tool.Name].id == task.ID && (task.Result.Err != nil || tools.ResultStatus(task.Result.Output) != "quote") {
+		delete(ts.recent, task.Tool.Name)
+	}
 	ts.deliveries = append(ts.deliveries, taskDelivery{task: task, origin: origin, coalesced: coalesced})
 	e.deps.Emit(live.TaskEvent{Envelope: live.Envelope{Type: live.ExtTask}, TaskID: task.ID, Tool: task.Tool.Name, Status: "done",
 		MemoryVersion: task.Request.MemoryVersion, TookMS: task.Result.Took.Milliseconds(), Error: errString(task.Result.Err)})
@@ -993,6 +1009,13 @@ func (e *Engine) maybeDeliver() {
 	}
 	delivery := ts.deliveries[0]
 	task := delivery.task
+	if task.Tool.Name == "quote_total" && ts.quoteTaskID != "" && (task.ID != ts.quoteTaskID || ts.quoteTaskRevision != ts.quoteRevisionSerial) {
+		delete(ts.ackPending, task.ID)
+		ts.deliveries[0] = taskDelivery{}
+		ts.deliveries = ts.deliveries[1:]
+		e.log.Info("quote: discarded result for superseded draft", "task", task.ID)
+		return
+	}
 	e.releaseCompletedCallingAck(task.ID)
 	e.tryReadyQuoteHandoff(delivery)
 	if ts.ackPending[task.ID] {
@@ -1068,6 +1091,12 @@ func (e *Engine) maybeDeliver() {
 	turn.QuoteResult = task.Result.Err == nil && tools.ResultStatus(task.Result.Output) == "quote"
 	if turn.QuoteResult && task.Tool.Name == "quote_total" && current {
 		ts.quotedSelection = true
+		if e.confirmsQuoteRevisions() {
+			var priced pricedQuote
+			if json.Unmarshal(task.Result.Output, &priced) == nil && len(priced.Selection) > 0 && priced.Total != nil {
+				ts.lastPricedQuote = &priced
+			}
+		}
 	}
 	attrs := []any{"tool", task.Tool.Name, "task", task.ID, "turn", turn.ID,
 		"waited_for_gap_ms", waited.Milliseconds(), "interrupting", busy, "memory_changed", task.Request.MemoryVersion != ver,

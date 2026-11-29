@@ -509,6 +509,11 @@ type DuplexConfig struct {
 	// a word (vad.gap_tolerance_ms is the scale). 0 turns it off.
 	EarlyFinalMS int `json:"early_final_ms"`
 
+	// FillerEarlyReleaseMS requests an ASR final after this much quiet. A
+	// complete thought can release its opener while the main turn stays pending.
+	// Zero keeps opener playback at the normal turn boundary.
+	FillerEarlyReleaseMS int `json:"filler_early_release_ms,omitempty"`
+
 	// ASRPredial opens the recognizer's connection when the detector first
 	// suspects speech, rather than when it is sure. The detector takes
 	// vad.min_speech_ms to be sure, which is about what the handshake costs, so

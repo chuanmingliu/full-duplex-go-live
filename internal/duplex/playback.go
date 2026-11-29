@@ -35,13 +35,16 @@ const (
 
 // Segment is one item on the speak channel.
 type Segment struct {
-	owner    *Turn
-	Kind     SegKind
-	Gen      uint64
-	TurnID   string
-	Revision int
-	Text     string
-	PCM      []byte
+	openerEnd    *time.Time
+	openerSource string
+	filler       *fillerCandidate
+	owner        *Turn
+	Kind         SegKind
+	Gen          uint64
+	TurnID       string
+	Revision     int
+	Text         string
+	PCM          []byte
 	// content distinguishes the model/result body from the opener already
 	// spoken at the pause. Only an entirely unplayed body may be handed off.
 	content bool
@@ -90,12 +93,14 @@ type PlayerConfig struct {
 // conversation that did not happen. Pacing costs nothing in perceived latency —
 // the first chunk still leaves as soon as it exists — and buys correct history.
 type Player struct {
-	cfg        PlayerConfig
-	emit       func(itemID string, pcm []byte, playAt time.Time)
-	onSpeaking func(bool)
-	onTruncate func(TruncationReport)
-	onTurnDone func(PlaybackReport)
-	onSegment  func(turnID, text string, playAt time.Time)
+	onOpenerPlayback func(Segment, string, time.Time)
+	emitOpener       func(string, string, []byte, time.Time)
+	cfg              PlayerConfig
+	emit             func(itemID string, pcm []byte, playAt time.Time)
+	onSpeaking       func(bool)
+	onTruncate       func(TruncationReport)
+	onTurnDone       func(PlaybackReport)
+	onSegment        func(turnID, text string, playAt time.Time)
 
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -216,7 +221,17 @@ func (p *Player) Run(gen *Generation) {
 		case SegEnd:
 			p.finishTurn(gen, seg)
 		default:
+			var end time.Time
+			if seg.openerSource != "" {
+				seg.openerEnd = &end
+			}
 			p.playAudio(gen, seg)
+			if seg.filler != nil {
+				p.playFillerTail(gen, seg)
+			}
+			if !end.IsZero() && p.onOpenerPlayback != nil {
+				p.onOpenerPlayback(seg, "playback_end", end)
+			}
 		}
 	}
 }
@@ -737,7 +752,20 @@ func (p *Player) playAudio(gen *Generation, seg Segment) {
 		p.emittedMS += chunkMS
 		p.playhead = p.playhead.Add(time.Duration(chunkMS*1000) * time.Microsecond)
 		p.mu.Unlock()
-		p.emit(seg.TurnID, chunk, playAt)
+		if seg.openerEnd != nil {
+			if seg.openerEnd.IsZero() && p.onOpenerPlayback != nil {
+				p.onOpenerPlayback(seg, "playback_start", playAt)
+			}
+			*seg.openerEnd = playAt.Add(time.Duration(chunkMS*1000) * time.Microsecond)
+			if seg.filler != nil && owner != nil {
+				owner.streamedOpenerBytes.Add(int64(len(chunk)))
+			}
+		}
+		if seg.openerSource != "" && p.emitOpener != nil {
+			p.emitOpener(seg.TurnID, seg.openerSource, chunk, playAt)
+		} else {
+			p.emit(seg.TurnID, chunk, playAt)
+		}
 	}
 }
 

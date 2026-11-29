@@ -64,3 +64,40 @@ func TestSplitDriverPassengerMedicalRevision(t *testing.T) {
 		t.Fatal("rider scope leaked across a topic change")
 	}
 }
+
+func TestInterruptedLiabilityAndPairedRidersShareOneConfirmation(t *testing.T) {
+	e := confirmationEngine()
+	e.tools.quoteBrief = &tools.QuoteBrief{Plan: "motor", Plans: map[string]tools.QuoteSelectionSchema{"motor": {Options: map[string][]string{"三者险": {"200万", "400万"}, driverMedical: {"2万", "20万"}, passengerMedical: {"2万", "20万"}}}}}
+	e.retainQuoteRequest(&Turn{ID: "interrupted", committed: true, Transcript: "不不不，三十星，你三者险要调成四百万。"})
+	e.history = []provider.Message{{Role: provider.RoleUser, Content: "司机乘客医保外。"}}
+	_, reply := e.prepareQuoteRevision(&Turn{ID: "amount", Transcript: "配个二十万。"}, revisionCall(`{"config":{"司机责任险":"20万"}}`))
+	p := e.tools.quoteRevision
+	if p == nil || len(p.Config) != 3 || p.Config["三者险"] != "400万" || p.Config[driverMedical] != "20万" || p.Config[passengerMedical] != "20万" || len(e.tools.unresolvedQuoteRequests) != 0 {
+		t.Fatal(reply)
+	}
+	e.history = append(e.history, provider.Message{Role: provider.RoleAssistant, Content: "司机乘客医保外各二十万，对吗？"})
+	if e.affirmedPairedRiders("对。", p) {
+		t.Fatal("assent to the riders alone confirmed the combined scope")
+	}
+	confirmed, reply := e.prepareQuoteRevision(&Turn{ID: "yes", Transcript: "确认报价。"}, revisionCall(confirmationArgs(p.ID, "confirm")))
+	if reply != "" || !strings.Contains(confirmed.Arguments, `"三者险":"400万"`) {
+		t.Fatal(confirmed, reply)
+	}
+	for _, q := range []string{"三者险四百万还是三百万？", "三者医保外四百万", "不要把三者险调成四百万。", "三者险四百万多少钱？"} {
+		if liabilityLimit(q) != "" {
+			t.Errorf("ambiguous or different coverage treated as a selection: %s", q)
+		}
+	}
+}
+
+func TestConflictingRetainedLiabilityLimitsAskBeforeStagingPair(t *testing.T) {
+	e := confirmationEngine()
+	e.tools.quoteBrief = &tools.QuoteBrief{Plan: "motor", Plans: map[string]tools.QuoteSelectionSchema{"motor": {Options: map[string][]string{"三者险": {"300万", "400万"}, driverMedical: {"20万"}, passengerMedical: {"20万"}}}}}
+	e.retainQuoteRequest(&Turn{ID: "first", Transcript: "三者险400万", committed: true})
+	e.retainQuoteRequest(&Turn{ID: "other", Transcript: "三者险300万", committed: true})
+	e.history = []provider.Message{{Role: provider.RoleUser, Content: "司机乘客医保外。"}}
+	_, reply := e.prepareQuoteRevision(&Turn{ID: "amount", Transcript: "配个二十万。"}, revisionCall(`{"config":{"医保外用药责任险-司机":"20万"}}`))
+	if !strings.Contains(reply, "unresolved_changes") || e.tools.quoteRevision != nil || len(e.tools.unresolvedQuoteRequests) != 2 {
+		t.Fatal(reply)
+	}
+}

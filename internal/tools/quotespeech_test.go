@@ -83,3 +83,17 @@ func TestComparisonReadsChangedPremiumsWithoutInventingMissingLines(t *testing.T
 		}
 	}
 }
+
+func TestDriverComparisonUsesPremiumFromCatalogAlias(t *testing.T) {
+	qs, err := ParseQuoteSpeech([]byte(DefaultQuoteSpeech))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := qs.Readout([]byte(`{"status":"quote","compare":true,"total":10316,"variants":[
+ {"label":"司机责任险10万","total":10380.8,"more":true,"diff_abs":64.8,"change":{"司机责任险":"10万"},"lines":[{"coverage":"司机险","premium":81}]},
+ {"label":"司机责任险20万","total":10461.8,"more":true,"diff_abs":145.8,"change":{"司机责任险":"20万"},"lines":[{"coverage":"司机险","premium":162}]}]}`))
+	if !strings.Contains(got, "司机责任险保费81元") || !strings.Contains(got, "司机责任险保费162元") || strings.Contains(got, "未返回") {
+		t.Fatal(got)
+	}
+	t.Log(got)
+}

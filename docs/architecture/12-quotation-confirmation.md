@@ -182,3 +182,24 @@ The replay fixes skill selection to isolate verified content retrieval and
 rendering. Independent catalog/host tests cover routing and bounded coverage
 context. Deterministic tests cover interrupted confirmation playback; these
 results do not measure acoustic interruption or handset latency.
+
+## Carrying coverage into the next quote
+
+For a selected-policy change, the per-call draft records the requested edits in
+`pending_revision.config` and the complete working selection in
+`pending_revision.selection`. Confirmation sends the selection snapshot to
+`quote_total`. Changing only the third-party liability limit therefore retains
+both previously selected medical riders. Comparison requests keep their own
+variants. The engine exposes the last successfully priced total with its matching
+selection and discards queued results superseded by a newer draft.
+
+### Holiday cover and questions about limits
+
+In a revised quotation, “节假日翻倍” introduces the holiday liability rider.
+A following “加加” stages `假日三者翻倍险: true` when the active plan offers it.
+The standard third-party liability tier remains part of the draft. On “保额吧”
+or “最高能赔多少”, GoLive explains the relevant limits and keeps the same pending
+revision, including when the model attempts to confirm, cancel or submit a
+different selection during that turn. A later confirmation submits the draft.
+
+When a caller accepts a recommendation with clear liability and passenger limits but unspecified medical coverage, GoLive stages the two known limits and asks which medical rider and amount to add. A scope-only answer keeps the amount open. Pricing requires a complete draft and a later confirmation. Cancelling the medical addition preserves the other staged changes.

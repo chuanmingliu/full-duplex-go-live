@@ -28,7 +28,7 @@ func (e *Engine) retainQuoteRequest(turn *Turn) {
 	text := strings.TrimSpace(turn.Transcript)
 	e.retainMedicalComparison(text)
 	_, medical := medicalLimitRequest(text)
-	if (!quotationChange.MatchString(text) && !medical) || coverageTopic.FindString(text) == "" {
+	if (!quotationChange.MatchString(text) && !medical && liabilityLimit(text) == "") || coverageTopic.FindString(text) == "" {
 		return
 	}
 	for _, request := range e.tools.unresolvedQuoteRequests {

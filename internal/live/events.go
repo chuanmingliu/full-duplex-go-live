@@ -460,6 +460,7 @@ type InputTranscriptEvent struct {
 // does not emit one, because generation end and playback end are different
 // moments and only the client knows the latter.
 type OutputAudioDelta struct {
+	OpenerSource string `json:"opener_source,omitempty"`
 	Envelope
 	Delta string `json:"delta"`
 	// Audio repeats Delta under the key golive used before it matched
@@ -728,6 +729,9 @@ type BackchannelEvent struct {
 
 // BackchannelStageEvent locates a generated candidate on the output session clock.
 type BackchannelStageEvent struct {
+	Source string `json:"source,omitempty"`
+	Role   string `json:"role,omitempty"`
+	TurnID string `json:"turn_id,omitempty"`
 	Envelope
 	ItemID        string `json:"item_id"`
 	Stage         string `json:"stage"`
