@@ -4,11 +4,13 @@ https://github.com/user-attachments/assets/37b17d29-3ef8-4bc5-aa58-8df145cac30a
 
 [Download the full-resolution demo (MP4, 6 min 13 s)](https://github.com/chuanmingliu/full-duplex-go-live/raw/refs/heads/master/demos/duplex-video/full-call.mp4)
 
-Unmute and jump to 2:54 to hear the caller interrupt Xiaocui mid-list and ask who shares the insurance coverage limit. Synchronized captions and four tracks (Listen, Transcribe, Think, Speak) show where the voices overlap. Each interruption zooms in on the time from caller onset to the cut command and from the command to the end of the assistant’s audio. Red text marks words that never played.
+Synchronized captions and four tracks (Listen, Transcribe, Think, Speak) show where the voices overlap. Each interruption zooms in on the time from caller onset to the cut command and from the command to the end of the assistant’s audio. Red text marks words that never played.
 
 **About the demo data**
 
 The demos use fictitious customer details and contain no real customer’s personally identifiable information (PII). All coverage limits, premiums, taxes, and quoted totals are fabricated for demonstration only. Each demo draws on a real-world business scenario, such as preparing a vehicle insurance quote or revising it when a caller changes coverage.
+
+For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 
 [![Built with Codex](https://img.shields.io/badge/Built_with-Codex-000000?style=flat)](https://openai.com/codex/)
 
@@ -623,5 +625,3 @@ any waveform viewer.
 ## License
 
 MIT.
-
-For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
