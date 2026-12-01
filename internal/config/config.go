@@ -82,7 +82,8 @@ type Config struct {
 	// and their conversation, which is what GET …/content and …/fork read.
 	// Empty disables storage: store:true is then accepted and ignored, and
 	// those two endpoints answer 404.
-	StoreDir string `json:"store_dir"`
+	StoreDir      string `json:"store_dir"`
+	LabelSpoolDir string `json:"label_spool_dir,omitempty"`
 	// LastCallFile, when set, is where the instructions and opening line of the
 	// last answered phone call are kept, readable by the server's user alone.
 	//
@@ -508,6 +509,11 @@ type DuplexConfig struct {
 	// a word (vad.gap_tolerance_ms is the scale). 0 turns it off.
 	EarlyFinalMS int `json:"early_final_ms"`
 
+	// FillerEarlyReleaseMS requests an ASR final after this much quiet. A
+	// complete thought can release its opener while the main turn stays pending.
+	// Zero keeps opener playback at the normal turn boundary.
+	FillerEarlyReleaseMS int `json:"filler_early_release_ms,omitempty"`
+
 	// ASRPredial opens the recognizer's connection when the detector first
 	// suspects speech, rather than when it is sure. The detector takes
 	// vad.min_speech_ms to be sure, which is about what the handshake costs, so
@@ -537,6 +543,9 @@ type DuplexConfig struct {
 	// telephone call. Zero disables it. Prepared quote audio is private to the
 	// call; unchanged validated results still govern what may be spoken.
 	QuoteReadoutWarmMax int `json:"quote_readout_warm_max"`
+	// QuoteInterruptionRecovery retains section-level quotation playback and
+	// exposes pause/resume controls to the response model. Opt in per profile.
+	QuoteInterruptionRecovery bool `json:"quote_interruption_recovery"`
 	// BackendPrefixWarm sends the backend a one-token request carrying the
 	// conversation so far when the caller starts speaking, so a provider with a
 	// prefix cache has it loaded by the time the real request follows. It
@@ -968,6 +977,7 @@ func (c *Config) applyEnv() {
 	setString(&c.Duplex.DelegationMode, "GOLIVE_DELEGATION_MODE")
 	setString(&c.Duplex.ClientDelegation, "GOLIVE_CLIENT_DELEGATION")
 	setString(&c.StoreDir, "GOLIVE_STORE_DIR")
+	setString(&c.LabelSpoolDir, "GOLIVE_LABEL_SPOOL_DIR")
 	setString(&c.LastCallFile, "GOLIVE_LAST_CALL_FILE")
 	setInt(&c.StoreTTLHours, "GOLIVE_STORE_TTL_HOURS")
 	setBool(&c.Realtime.Enabled, "GOLIVE_REALTIME_ENABLED")

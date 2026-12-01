@@ -274,6 +274,14 @@ func (rt *realtimeState) translate(event any) []map[string]any {
 			"delta":         ev.Delta,
 		})
 
+	case live.BackchannelStageEvent:
+		if ev.Role != "opener" && ev.Stage == "playback_end" && rt.respOpen && rt.respItem == ev.ItemID {
+			status := "completed"
+			if ev.Reason != "completed" {
+				status = "cancelled"
+			}
+			return rt.finish(status)
+		}
 	case live.TurnMetricsEvent:
 		if rt.respOpen && rt.respItem == ev.TurnID {
 			return rt.finish("completed")
@@ -1082,8 +1090,9 @@ func (s *Server) handlePhrases(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var body struct {
-		Phrases []string `json:"phrases"`
-		Openers bool     `json:"openers"`
+		Phrases               []string `json:"phrases"`
+		Openers               bool     `json:"openers"`
+		IncludeProfileOpeners bool     `json:"include_profile_openers"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_json"})
@@ -1108,6 +1117,10 @@ func (s *Server) handlePhrases(w http.ResponseWriter, r *http.Request) {
 	// phrases are new; the synthesis runs on, paced for the synthesizer's
 	// rate limit (3 s a phrase), after the answer: a save on the panel
 	// returns at once and the phrases are in the cache within a minute.
+	if body.IncludeProfileOpeners {
+		texts = append(texts, s.cfg.Duplex.OpenerPhrases...)
+		texts = append(texts, s.cfg.Duplex.OpenerQuestionPhrases...)
+	}
 	if body.Openers {
 		o, err := duplex.FetchOpenersFor(s.cfg)
 		if err != nil {

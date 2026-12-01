@@ -45,7 +45,7 @@ func (e *Engine) prepareSkills(ctx context.Context, job backendJob, req provider
 		text = job.request
 	}
 	out := skillOutput{Status: "no_match", Scope: skillScope(job.turn), MemoryVersion: version}
-	docs, renderingVersion, err := e.skills.PrepareWithTrace(ctx, coverageSelectionText(req.Messages, text), memory, &trace)
+	docs, renderingVersion, err := e.skills.PrepareContextWithTrace(ctx, coverageSelectionText(req.Messages, text), recentCallerContext(req.Messages, text), memory, &trace)
 	if err != nil {
 		out.Status = "unavailable"
 	} else if len(docs) > 0 {
@@ -69,31 +69,15 @@ func (e *Engine) prepareSkills(ctx context.Context, job backendJob, req provider
 		if current != version {
 			out.Status, out.Guidance, out.MemoryVersion = "expired", nil, current
 		}
-		for _, guide := range out.Guidance {
-			if _, guarded := guide.State["wechat.status"]; guarded {
-				e.wechatTurn = job.turn
-			}
-		}
 		fresh := req
 		fresh.Messages = e.snapshotMessages(job.turn, false)
-		if renderingVersion == 2 && len(out.Guidance) > 0 && fillSkillContentSlot(fresh.Messages, out.Guidance) {
-			out.RenderingVersion = 2
-			// The body now resides in the first system message. Keep only its
-			// provenance here, without modifying the retrieved guidance slice.
-			out.Guidance = append([]skillsmcp.Guidance(nil), out.Guidance...)
-			for i := range out.Guidance {
-				out.Guidance[i].Text = ""
-			}
-		}
-		if out.Status != "no_match" {
-			raw, _ := json.Marshal(out)
-			fresh.Messages = append(fresh.Messages, provider.Message{Role: provider.RoleSystem, Name: skillsmcp.ToolName, Content: string(raw)})
-		}
-		if out.Status == "unavailable" || out.Status == "expired" {
-			fresh.Messages = append(fresh.Messages, provider.Message{Role: provider.RoleSystem, Content: "当前业务指导未能加载。只使用原始提示已明确提供的业务步骤，不要自行编造页面入口、按钮或业务结果。信息不足时询问用户当前状态。"})
-		}
-		if len(out.Guidance) > 0 {
-			fresh.Messages = append(fresh.Messages, provider.Message{Role: provider.RoleSystem, Content: "Apply this turn's configured business guidance to the latest user request only, subject to original instructions, current business state and tool permissions. Use existing tools directly when needed. Ask for clarification if the request is ambiguous."})
+		e.renderSkillOutput(job.turn, &fresh, out, renderingVersion)
+		if job.turn != nil && job.turn.Transcript != "" {
+			// Selection rebuilds the messages from current engine state.
+			// Recompute the quote tool requirement and its matching guidance.
+			fresh.ToolChoice = e.backend.ToolChoice
+			e.requireQuoteScopeControl(job.turn, &fresh)
+			e.applyQuoteTurnPolicy(job.turn, &fresh)
 		}
 		ready <- rendered{fresh, started, out.Status, current}
 	})
@@ -113,6 +97,36 @@ func (e *Engine) prepareSkills(ctx context.Context, job backendJob, req provider
 	}
 	e.log.Info("skills: prepare", "turn", turnID, "response", job.responseID, "status", result.outcome, "rendering_version", renderingVersion, "memory_version_start", version, "memory_version_end", result.memoryVersion, "ms", ended.Sub(began).Milliseconds(), "us", ended.Sub(began).Microseconds(), "trace", string(detail))
 	return result.req
+}
+
+// renderSkillOutput mutates only the request's message snapshot.
+func (e *Engine) renderSkillOutput(turn *Turn, req *provider.LLMRequest, out skillOutput, renderingVersion int) {
+	for _, guide := range out.Guidance {
+		if _, guarded := guide.State["wechat.status"]; guarded {
+			e.wechatTurn = turn
+		}
+	}
+	if renderingVersion == 2 && len(out.Guidance) > 0 && fillSkillContentSlot(req.Messages, out.Guidance) {
+		out.RenderingVersion = 2
+		// The body now resides in the first system message. Keep only its
+		// provenance here, without modifying the retrieved guidance slice.
+		out.Guidance = append([]skillsmcp.Guidance(nil), out.Guidance...)
+		for i := range out.Guidance {
+			out.Guidance[i].Text = ""
+		}
+	}
+	if out.Status != "no_match" {
+		raw, _ := json.Marshal(out)
+		req.Messages = append(req.Messages, provider.Message{Role: provider.RoleSystem, Name: skillsmcp.ToolName, Content: string(raw)})
+	}
+	if out.Status == "unavailable" || out.Status == "expired" {
+		req.Messages = append(req.Messages, provider.Message{Role: provider.RoleSystem, Content: "当前业务指导未能加载。只使用原始提示已明确提供的业务步骤，不要自行编造页面入口、按钮或业务结果。信息不足时询问用户当前状态。"})
+	}
+	if len(out.Guidance) > 0 {
+		req.Messages = append(req.Messages, provider.Message{Role: provider.RoleSystem, Content: "Apply this turn's configured business guidance to the latest user request only, subject to original instructions, current business state and tool permissions. Use existing tools directly when needed. Ask for clarification if the request is ambiguous."})
+	}
+	req.Messages = quoteRecoveryLast(req.Messages)
+	e.prepareQuoteClarification(turn, out.Guidance, req)
 }
 
 // businessStateNote is intentionally outside the optional MCP component so a
@@ -136,6 +150,34 @@ func businessStateNote(memory json.RawMessage) string {
 		return "微信添加尚未获得确认同意。若用户只问概念，仅简短解释概念，不推测界面路径，不主动询问或邀请添加微信。仅问概念时在定义后结束回答，不追加任何问题，包括是否需要帮忙或添加微信。只有用户明确要求或同意添加时，才调用 update_memory，以 patch={\"wechat\":{\"status\":\"consented\"}} 记录同意，再开始操作指引。用户拒绝时记录 status=declined。不能把用户说已添加当成后端 addV 确认。"
 	}
 	return ""
+}
+
+// Only the preceding caller turn is available for semantic recall. Exclude
+// assistant guesses, tools, prompts and working memory from the search text.
+func recentCallerContext(messages []provider.Message, current string) string {
+	current = strings.TrimSpace(current)
+	previous := ""
+	seenLatest := false
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
+		if msg.Role != provider.RoleUser || strings.TrimSpace(msg.Content) == "" {
+			continue
+		}
+		text := strings.TrimSpace(msg.Content)
+		if !seenLatest {
+			seenLatest = true
+			// Unanswered consecutive caller turns share one model message.
+			if prefix, ok := strings.CutSuffix(text, "\n"+current); ok && current != "" {
+				previous = prefix
+				break
+			}
+			continue
+		}
+		previous = text
+		break
+	}
+	runes := []rune(previous)
+	return string(runes[max(0, len(runes)-256):])
 }
 
 func latestUserText(messages []provider.Message) string {

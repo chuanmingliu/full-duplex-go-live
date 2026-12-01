@@ -222,7 +222,7 @@ Subsequent JSON examples show method parameters or result bodies as labeled. Wra
 | `skills/get` | `uri` | `resultType: complete`, one `skill` entry |
 | `resources/list` | SDK list parameters | Available resource metadata |
 | `resources/read` | `uri` | `contents` with resource text and MIME type |
-| `prompts/list` | SDK list parameters | `outbound-turn` metadata and argument descriptions |
+| `prompts/list` | SDK list parameters | `outbound-turn` and `working-memory-recall` metadata and argument descriptions |
 | `prompts/get` | `name`, `arguments` | Selected skill resource links and selection metadata |
 | `tools/list` | SDK list parameters | Currently enabled tools and generated JSON schemas |
 | `tools/call` | `name`, `arguments` | Tool content, structured result or tool error |
@@ -360,6 +360,7 @@ Call `prompts/get` with `name=outbound-turn`. All prompt argument values are str
 | `event` | Yes | `auto` or an explicit event matching `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`, at most 96 bytes |
 | `utterance` | For useful automatic matching | Current user text, at most 24,000 bytes |
 | `state` | Optional | Serialized flat JSON object of string values, at most 8,192 bytes, default empty object |
+| `recent_context` | Optional | Previous caller text for negotiated semantic recall, at most 2,048 UTF-8 bytes |
 
 Use `{"wechat.status":"consented"}` as projected state. A nested `wechat` object is incompatible with the prompt's string-valued map. Explicit event matching uses exact event membership and all state guards. Automatic selection evaluates each skill's exclusion patterns, requires a match pattern, requires at least one event binding, then checks availability and state. The implementation uses that skill's first configured event for the internal membership check. It does not classify the utterance into a specific event among that skill's bindings.
 
@@ -394,6 +395,7 @@ Operator edits can change these default outcomes.
 | `请按现有方案给我报个价` with `auto` | Any | `motor-quotation` |
 | `微信服务通知在哪里找？` with `auto` | `consented` | `wechat-service-notification` |
 | `接下来呢？` with `auto` | `consented` | `wechat-service-notification` |
+| Explicit checkout or coverage edits on the product page with `auto` | Published skill guards | `place-order` |
 | `不要给我报价了` with `auto` | Any | Empty selection |
 
 The short continuation pattern is state-gated and can match without an explicit WeChat word. Evaluate new routing rules against unrelated conversation as well as intended matches.
@@ -490,7 +492,7 @@ Evaluates the currently published catalog using plain JSON.
 }
 ```
 
-Here `state` is an object. The response contains `revision`, `skills` as complete matching catalog skill objects, `tools` as dependent names and `prompt_rendering` with the effective `version`. Preview performs selection only. For v2, the panel also displays its entered original prompt followed by selected skill bodies in `<additional_skill_instructions>`. The engine supplies its own current host policy and working memory during actual rendering. Generation and quotation execution require their own APIs.
+Here `state` is an object. The response contains `revision`, `skills` as complete matching catalog skill objects, `tools` as dependent names and `prompt_rendering` with the effective `version`. Preview uses the same published rules and recall path as negotiated turn preparation. Supply optional `recent_context` and inspect `retrieval` and `fallback_reason`. Preview performs selection only. For v2, the panel also displays its entered original prompt followed by selected skill bodies in `<additional_skill_instructions>`. The engine supplies its own current host policy and working memory during actual rendering. Generation and quotation execution require their own APIs.
 
 For a read-only check of the published insurance skill, preview `{"event":"auto","utterance":"交强险一般保障什么？","state":{}}`. On ThinkPad revision 8 the response contains one skill named `vehicle_insurance_concepts` and an empty `tools` array. A fresh installation must publish the skill or restore a catalog containing it to reproduce this result. [Skill instructions](vehicle_insurance_concepts/SKILL.md) · [Routing rules](vehicle_insurance_concepts/routing.json).
 
@@ -769,16 +771,92 @@ and explicit no-quotation requests retain the quotation exclusions.
 Matching `医保费` is routing evidence, not an authoritative correction to the
 caller's selection. The quotation instructions require the recent explicit
 三者/司机/乘客 scope or a clarification before executing an ambiguous change.
-Routing is still configured pattern matching, not a general semantic classifier.
+These patterns provide the direct routing path. Negotiated contextual recall can search skill descriptions on a rule miss.
 Updating the server binary does not overwrite published skill edits. Publish
 the revised matchers and bodies through the panel using its current revision,
 retain the previous catalog, and verify both `prompts/get` and `resources/read`.
 
 ## Negotiated turn preparation
 
-Active Call advertises `ai.liuchuanming.golive/turn-preparation` version `"1"`
+GoLive’s LLM integration advertises `ai.liuchuanming.golive/turn-preparation` version `"1"`
 in client capabilities. `prompts/get` for `outbound-turn` then includes
 `prepared` under its turn metadata, containing exact manifests and bodies from
 one catalog snapshot. The host verifies those resources directly. Older clients
 continue receiving resource links. See the selection architecture for routing,
 state, deadline and fallback behavior.
+
+### Contextual recall and progressive disclosure
+
+Use **Skill recall** in the panel to choose Rules only, Automatic by catalog size,
+or Semantic fallback on rule miss. Automatic keeps the existing default threshold
+of 50 enabled skills and activates recall when the count exceeds the threshold.
+Publishing a mode changes the next request. Semantic recall requires a configured
+embedding provider. On unavailability or timeout the server uses lexical search
+over the current utterance within the remaining request deadline.
+
+On an explicit event or regex match the server keeps the direct routing path.
+On a rule miss, a compatible GoLive client can supply the current utterance
+and up to 256 characters of the preceding caller turn. The original prompt,
+assistant messages, raw tool output and working-memory contents are outside that
+search text. Projected state is applied separately as an eligibility filter.
+Exclusions always evaluate the current utterance. When a direct match is
+excluded and no other direct rule matches, the server skips semantic recall
+so a declined workflow cannot be replaced by a neighboring one. Standalone
+greetings, farewells and bare refusals also skip recall on a rule miss. When recall calls an embedding
+provider, that provider receives the search text and indexed skill descriptions.
+
+The server ranks the compact skill descriptions, resolves the selected URI
+against the same revision, loads the selected body and required dependencies,
+then returns manifests, digests and Markdown for host verification. This reuses
+the search/resolve/load pipeline within the negotiated MCP response and avoids
+sending every skill body to the model. The selected guidance flows into either
+the appended instructions or the v2 slot. Selecting a skill grants no new tool
+or business permission.
+
+The progressive disclosure shape follows the
+[Claude skill authoring guide](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices)
+and [Agent Skills best practices](https://agentskills.io/skill-creation/best-practices#structure-large-skills-with-progressive-disclosure).
+
+### Background working-memory recall
+
+Publish the **Working-memory recall** settings in the admin panel to opt in.
+The catalog accepts this object as `working_memory_recall`.
+
+```json
+{
+  "enabled": true,
+  "function": "recall_business_guidance",
+  "selector_prompt": "Choose all relevant candidates for the current caller request. Abstain when the intent is unclear.",
+  "candidates": ["motor-quotation", "wechat-service-notification", "tool:quote_total"]
+}
+```
+
+`prompts/get` for `working-memory-recall` returns configuration, candidate
+descriptions and the catalog revision in `_meta["ai.liuchuanming.golive/turn"]`.
+It requires the runtime credential. GoLive refreshes this registration in
+the background every five seconds. Only published, enabled candidates appear.
+When requested with argument `route_snapshot="1"`, the response also includes
+bounded direct rules and verified-load inputs for standalone, nonconflicting
+candidates. GoLive verifies the bodies and compiles the rules in the background.
+A direct rule is evaluated against the current transcript and projected state,
+even when a newer ASR revision has invalidated the selector's earlier result.
+The selector uses one request to the configured GoLive LLM per lookup and
+receives candidate descriptions and bounded caller text. Its output is a JSON
+array of up to four allowed IDs.
+
+GoLive prepares rules and embedding guidance in parallel with the selector.
+Both paths use negotiated `outbound-turn`, passing the catalog revision as
+`recall_revision` and selected IDs as a JSON string in `recall_ids`. The
+server checks revision, exclusions, state, dependencies and conflicts before
+returning manifests and bodies for verification. `tool:quote_total` can recall
+eligible quotation guidance associated with the registered tool. Pricing and
+confirmation still use the existing GoLive tool contract.
+
+The response uses guidance already in memory for the same caller text, context
+and working-memory version, or uses the preloaded rules against the current
+turn if background guidance is unavailable. Accepted skills share the default prompt's
+`skill_content` slot, with one Markdown heading per skill when several apply.
+If guidance is pending, empty or stale, generation starts with the default
+prompt. Disabling background recall restores the catalog's configured renderer
+and existing preparation path. The panel's turn preview exercises synchronous
+routing.

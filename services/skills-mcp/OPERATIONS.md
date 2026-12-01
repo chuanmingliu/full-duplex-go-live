@@ -59,7 +59,7 @@ The verified catalog returns `8 1 ['vehicle_insurance_concepts'] []`. After a pu
 
 ## 2. Edit skills and check the result
 
-From the **Mac**, open the existing [local panel](http://127.0.0.1:18794/). If the tunnel is absent, run the following in a terminal and leave it open. In a second terminal, copy the credential. A successful clipboard command produces no terminal output; check the pipeline exit status and paste directly into the panel.
+From the **Mac**, open **Skills & tools** in the signed-in Leads panel. This uses the existing Leads token through a same-origin bridge to the catalog editor. The MCP administrator token stays on the box. The [standalone panel](http://127.0.0.1:18794/) uses the MCP administrator token. If the tunnel is absent, run the following in a terminal and leave it open. In a second terminal, copy the credential. A successful clipboard command produces no terminal output; check the pipeline exit status and paste directly into the panel.
 
 ```sh
 ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
@@ -75,6 +75,13 @@ ssh chuanming@192.168.71.9 'cat ~/golive-skills-mcp/secrets/admin' | pbcopy
 2. Publish the complete catalog. **Preview a published turn** reads the published revision; previewing before publishing exercises the old rules. For draft testing before production publication, use an isolated copy of the catalog. On HTTP 409, retain your draft, reload the current revision, reconcile the other changes and publish again.
 3. Preview a positive example and a case that should yield no skill. In the current catalog, the insurance question above selects only the concepts skill; “服务通知在哪里找？” with `{"wechat.status":"consented"}` selects WeChat guidance; repeating it with `{"wechat.status":"added"}` suppresses that skill. Check the returned tools as well as the skill names.
 4. For a change affecting the caller, run the original **call sim** workflow, then inspect **Skills / MCP** in Call Journal. Check the selected URI, digest, catalog revision, render outcome and time for the turn. The panel preview tests routing; the Journal trace shows what reached the engine's prompt preparation. See [call operations](../../CALL-OPERATIONS.md).
+
+**Working-memory recall** sits below **Skill recall** on the authenticated
+**Skills & tools** page. Open the Working-memory recall settings link at the
+top of the editor. On the ThinkPad, the [Leads link](http://192.168.71.9:8791/skills-tools/#working-memory-recall)
+uses the operator’s existing Leads sign-in. This setting publishes candidate IDs and the
+selector prompt. Current engines preload eligible direct rules from the published
+revision when recall is enabled.
 
 The panel also publishes `addV` response templates. The tracking backend sends its authenticated HTTP callback to **GoLive**. GoLive reads the response template from MCP. Moving the catalog therefore changes the guidance and template lookup route; the event producer continues to target GoLive. See [tracking events](../../docs/services/tracking-events.md).
 

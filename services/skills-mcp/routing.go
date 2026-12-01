@@ -65,13 +65,14 @@ func (s Skill) matches(event string, state map[string]string) bool {
 }
 
 type turnInput struct {
-	Event     string            `json:"event"`
-	Utterance string            `json:"utterance"`
-	State     map[string]string `json:"state"`
+	Event         string            `json:"event"`
+	Utterance     string            `json:"utterance"`
+	RecentContext string            `json:"recent_context,omitempty"`
+	State         map[string]string `json:"state"`
 }
 
 func (c Catalog) selectTurn(t turnInput) ([]Skill, []string, error) {
-	if (t.Event != "auto" && !signalName.MatchString(t.Event)) || len(t.Event) > 96 || len(t.Utterance) > 24000 {
+	if (t.Event != "auto" && !signalName.MatchString(t.Event)) || len(t.Event) > 96 || len(t.Utterance) > 24000 || len(t.RecentContext) > 2048 {
 		return nil, nil, errors.New("invalid business event")
 	}
 	skills := []Skill{}
@@ -98,6 +99,9 @@ func registerOutboundPrompt(server *mcp.Server, c Catalog, index *skillIndex) {
 	server.AddPrompt(&mcp.Prompt{Name: "outbound-turn", Description: "Select skill references for the current outbound event and confirmed business state.", Arguments: []*mcp.PromptArgument{
 		{Name: "event", Required: true, Description: "A normalized business event such as wechat.notification_help."},
 		{Name: "utterance", Description: "Current user text for event auto; matched using operator-maintained regular expressions."},
+		{Name: "recent_context", Description: "Bounded previous caller text for semantic fallback only."},
+		{Name: "recall_revision", Description: "Published catalog revision for background working-memory preparation."},
+		{Name: "recall_ids", Description: "JSON array of selected working-memory candidate IDs."},
 		{Name: "state", Description: "JSON object of projected string state values, e.g. {\"wechat.status\":\"consented\"}."},
 	}}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		args := req.Params.Arguments
@@ -107,24 +111,26 @@ func registerOutboundPrompt(server *mcp.Server, c Catalog, index *skillIndex) {
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "invalid projected state"}
 		}
 		messages := []*mcp.PromptMessage{}
-		input := turnInput{Event: event, State: state, Utterance: args["utterance"]}
+		input := turnInput{Event: event, State: state, Utterance: args["utterance"], RecentContext: args["recent_context"]}
+		recall, err := c.recallSelection(args, supportsPreparedTurn(req))
+		if err != nil {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()}
+		}
 		skills, tools, err := c.selectTurn(input)
 		var prepared *preparedTurn
-		if supportsPreparedTurn(req) {
+		if recall != nil && trailingRecallRefusal.MatchString(strings.TrimSpace(input.Utterance)) {
+			skills, tools = nil, nil
+			prepared = &preparedTurn{Version: 1, Resources: []loadedSkill{}, Retrieval: "rules", FallbackReason: "caller_declined"}
+		} else if supportsPreparedTurn(req) {
 			prepared, err = index.prepareTurn(ctx, input, skills, err)
 			if errors.Is(err, errPreparedTooLarge) {
 				prepared, err = nil, nil
 			}
+			if err == nil && prepared != nil && len(recall) > 0 {
+				err = index.mergeWorkingMemoryRecall(ctx, c.WorkingMemoryRecall, input, prepared, recall)
+			}
 			if err == nil && prepared != nil {
-				skills = nil
-				tools = nil
-				for _, resource := range prepared.Resources {
-					item := index.items[index.byURI[resource.Manifest.URI]].skill
-					skills = append(skills, item)
-					if item.Tool != "" && !slices.Contains(tools, item.Tool) {
-						tools = append(tools, item.Tool)
-					}
-				}
+				skills, tools = index.selectedSkills(prepared)
 			}
 		}
 		if err != nil {
@@ -140,6 +146,9 @@ func registerOutboundPrompt(server *mcp.Server, c Catalog, index *skillIndex) {
 }
 
 func (s Skill) excludesText(text string) bool {
+	if s.Name == placeOrderSkill && purchaseRefusal.MatchString(text) {
+		return true
+	}
 	for _, pattern := range s.Exclude {
 		if regexp.MustCompile(pattern).MatchString(text) {
 			return true
@@ -149,10 +158,13 @@ func (s Skill) excludesText(text string) bool {
 }
 
 func (s Skill) matchesText(text string) bool {
-	if s.excludesText(text) {
-		return false
-	}
+	return !s.excludesText(text) && s.matchesPositiveRule(text)
+}
 
+func (s Skill) matchesPositiveRule(text string) bool {
+	if s.Name == placeOrderSkill {
+		return purchaseIntent.MatchString(text)
+	}
 	for _, pattern := range s.Match {
 		if regexp.MustCompile(pattern).MatchString(text) {
 			return true

@@ -3,6 +3,7 @@ package journal
 import (
 	"bufio"
 	"fmt"
+	"github.com/chuanmingliu/golive/internal/quotetrace"
 	"io"
 	"math"
 	"sort"
@@ -262,10 +263,11 @@ type Call struct {
 
 // QuoteStep is one step of a quotation, from the log.
 type QuoteStep struct {
-	TS   float64 `json:"t_s"`
-	Kind string  `json:"kind"` // memory, asked, need, quote, error, delivered, other
-	Task string  `json:"task,omitempty"`
-	Tool string  `json:"tool,omitempty"`
+	MCP  *quotetrace.Event `json:"mcp,omitempty"`
+	TS   float64           `json:"t_s"`
+	Kind string            `json:"kind"` // memory, asked, need, quote, error, delivered, other
+	Task string            `json:"task,omitempty"`
+	Tool string            `json:"tool,omitempty"`
 	// memory: the keys recorded, the version after.
 	Keys    string `json:"keys,omitempty"`
 	Version int    `json:"version,omitempty"`
@@ -283,6 +285,13 @@ type QuoteStep struct {
 	WaitedMS     int  `json:"waited_ms,omitempty"`
 	Interrupting bool `json:"interrupting,omitempty"`
 	TookMS       int  `json:"took_ms,omitempty"`
+	// recovery: quotation delivery state, without private spoken content.
+	Turn          string `json:"turn,omitempty"`
+	Status        string `json:"status,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Completed     string `json:"completed,omitempty"`
+	Remaining     string `json:"remaining,omitempty"`
+	Interruptions int    `json:"interruptions,omitempty"`
 }
 
 // --- reading the log ---
@@ -384,6 +393,7 @@ type callBuild struct {
 	copyWins            map[int]int
 	openerScenarios     map[string]string
 	deliveries          []Line
+	continuations       []Line
 	coalescedDeliveries []Line
 	transcriptLog       bool
 	transcriptSeq       int
@@ -577,6 +587,8 @@ func (ix *Indexer) Feed(l Line) {
 	cb.readFiller(l)
 	cb.readSkill(l)
 	switch l.Msg {
+	case "quote: delivery progress":
+		cb.call.Quotation = append(cb.call.Quotation, QuoteStep{TS: cb.at(l.Time), Kind: "recovery", Task: l.Get("task"), Turn: l.Get("turn"), Status: l.Get("status"), Reason: l.Get("reason"), Version: l.N("memory_version"), Completed: l.Get("completed"), Remaining: l.Get("remaining"), Interruptions: l.N("interruptions")})
 	case "transcript: assistant output enabled", "transcript: assistant segment started":
 		cb.readOutputTranscript(l)
 	case "realtime: session.update":
@@ -841,6 +853,8 @@ func (ix *Indexer) Feed(l Line) {
 			st.Kind = "other"
 		}
 		cb.call.Quotation = append(cb.call.Quotation, st)
+	case "tools: continuing with function results":
+		cb.continuations = append(cb.continuations, l)
 	case "tools: delivering a task's result":
 		cb.deliveries = append(cb.deliveries, l)
 		if id := l.Get("turn"); id != "" {
@@ -922,6 +936,33 @@ func (cb *callBuild) finish() *Call {
 		c.Warnings = append(c.Warnings, *cb.warn[k])
 	}
 	return &c
+}
+
+// spokenStart follows the clock used by the player. Recognition can close
+// the caller's utterance after a speculative opener has already started.
+func spokenStart(l Said) float64 {
+	if l.Who == "caller" && l.StartS > 0 && l.StartS < l.TS {
+		return l.StartS
+	}
+	return l.TS
+}
+
+func sortSpokenLines(lines []Said) {
+	sort.SliceStable(lines, func(i, j int) bool {
+		a, b := spokenStart(lines[i]), spokenStart(lines[j])
+		if a != b {
+			return a < b
+		}
+		return lines[i].Who == "caller" && lines[j].Who != "caller"
+	})
+}
+
+// Older stored transcripts were ordered by utterance end.
+func conversationInOrder(c *Call) *Call {
+	out := *c
+	out.Transcript = append([]Said(nil), c.Transcript...)
+	sortSpokenLines(out.Transcript)
+	return &out
 }
 
 // transcript is the conversation in order: everything the assistant said,

@@ -62,6 +62,8 @@ type Deps struct {
 	LLM           provider.LLM
 	TTS           provider.TTS
 	BackgroundTTS *provider.BackgroundTTSFactory
+	ListenerTTS   provider.TTS
+	ListenerPool  *provider.BackgroundTTSFactory
 	Emit          Emit
 	Log           *slog.Logger
 }
@@ -117,8 +119,13 @@ type Engine struct {
 	hasInterrupted                          bool                  // loop-owned; later prompts identify the newest request explicitly
 	wechatTurn                              *Turn                 // current generation giving WeChat guidance
 	wechatAdded                             bool                  // authoritative completion, owned by the loop
+	productPageOpened                       bool                  // backend tracking state for the current call
 	eventResponse                           *pendingEventResponse // loop-owned callback speech
 	skills                                  *skillsmcp.Client
+	workingMemoryRecall                     workingMemoryRecall
+	streamingGuard                          tools.StreamingGuard // initialized before starting the session loop
+	turnTaking                              turnTakingState
+	userPrompt                              tools.UserPrompt
 	opts                                    Options
 	talkerPending                           *talkerOpener
 	talkerStarted                           time.Time
@@ -213,12 +220,25 @@ type Engine struct {
 	hold          *floorHold
 	// turnBeforeUtterance is whatever was already being said when the current
 	// utterance opened. It is not a candidate for this utterance's origin.
-	turnBeforeUtterance *Turn
-	history             []provider.Message
-	instrMu             sync.RWMutex
-	instr               string
-	lastBC              time.Time
-	bcSeq               int
+	turnBeforeUtterance  *Turn
+	history              []provider.Message
+	instrMu              sync.RWMutex
+	instr                string
+	fillerConfig         tools.BackchannelService
+	filler               *fillerCandidate
+	fillerAttemptAt      time.Time
+	fillerWindow         time.Time
+	fillerAttempts       int
+	fillerUtterance      int64
+	listenerConfig       tools.BackchannelService
+	lastListenerAudioEnd time.Time // maintained by the engine loop after side-track PCM emission
+	listener             *listenerCandidate
+	listenerNext         time.Time
+	listenerTimer        *time.Timer
+	listenerClock        <-chan time.Time
+	outputMu             sync.Mutex
+	lastBC               time.Time
+	bcSeq                int
 	// lastAck and lastFiller keep a phrase from being chosen twice running.
 	lastAck    string
 	lastFiller string
@@ -355,13 +375,15 @@ type asrEvent struct {
 }
 
 type asrRun struct {
-	id            uint64
-	stream        provider.ASRStream
-	itemID        string
-	startMS       int64
-	endMS         int64
-	lastText      string
-	prefedSamples int
+	// A genuine ASR final may arrive before the opener quiet interval.
+	pendingFillerFinal string
+	id                 uint64
+	stream             provider.ASRStream
+	itemID             string
+	startMS            int64
+	endMS              int64
+	lastText           string
+	prefedSamples      int
 	// changedAt is when lastText last changed — changedAtMS the same moment
 	// on the detector's audio clock — and activeAtChange how much of the
 	// utterance had been voiced by then: together, how long the caller has
@@ -379,6 +401,8 @@ type asrRun struct {
 	// finalSeen is set once the utterance has been concluded, by the
 	// recognizer's final transcript or by giving up on one.
 	finalSeen bool
+	cueSeen   bool // a recognized partial already yielded the floor
+	cueFinal  bool // this run's standalone cue already started a wait
 
 	// prevHyp is the hypothesis before lastText; committed is how much of the
 	// utterance has gone out on the append-only transcript; shown is the last
@@ -466,6 +490,7 @@ func New(opts Options, deps Deps) *Engine {
 		recordedUser: map[string]bool{},
 		startAt:      time.Now(),
 	}
+	e.streamingGuard = tools.BuiltinStreamingGuard()
 	e.tracker = NewTracker(&e.gen)
 	e.player = NewPlayer(PlayerConfig{
 		Rate:    opts.ClientRate,
@@ -473,6 +498,20 @@ func New(opts Options, deps Deps) *Engine {
 		Paced:   opts.Cfg.Duplex.PlaybackPaced,
 		LeadMS:  opts.Cfg.Duplex.PlaybackLeadMS,
 	}, e.emitAudio)
+	e.player.emitOpener = func(item, source string, pcm []byte, at time.Time) {
+		e.outputMu.Lock()
+		defer e.outputMu.Unlock()
+		e.emitTrackedPCM(item, source, pcm, at)
+	}
+	e.player.onOpenerPlayback = func(seg Segment, stage string, at time.Time) {
+		id := seg.TurnID
+		version := 0
+		if seg.filler != nil {
+			id = seg.filler.id
+			version = seg.filler.version
+		}
+		e.deps.Emit(live.BackchannelStageEvent{Envelope: live.Envelope{Type: live.ExtBackchannelStage}, Role: "opener", Source: seg.openerSource, ItemID: id, TurnID: seg.TurnID, Stage: stage, AtMS: at.Sub(e.startAt).Milliseconds(), Text: seg.Text, ConfigVersion: version})
+	}
 	e.player.OnSpeaking(e.onSpeakingChanged)
 	e.player.OnTruncate(e.onTruncated)
 	e.player.OnTurnDone(e.onTurnDone)
@@ -493,6 +532,18 @@ func New(opts Options, deps Deps) *Engine {
 func (e *Engine) Start(ctx context.Context) {
 	e.startOutputTranscript()
 	e.ctx, e.cancel = context.WithCancel(requestlog.WithScope(ctx, requestlog.Scope{SessionID: e.opts.SessionID}))
+	var promptConfigs sync.WaitGroup
+	promptConfigs.Add(2)
+	go func() {
+		defer promptConfigs.Done()
+		e.loadStreamingGuard()
+	}()
+	go func() {
+		defer promptConfigs.Done()
+		e.loadUserPrompt()
+	}()
+	e.loadTurnTaking()
+	promptConfigs.Wait()
 	if d := e.opts.Cfg.Duplex; d.BackchannelDetectorMode != "" {
 		e.detector = backchannel.New(e.ctx, d.BackchannelDetectorURL, e.log)
 		e.detectorReady = e.detector.Updates
@@ -501,6 +552,11 @@ func (e *Engine) Start(ctx context.Context) {
 	e.wg.Add(2)
 	go func() { defer e.wg.Done(); e.player.Run(&e.gen) }()
 	go func() { defer e.wg.Done(); e.loop() }()
+	if e.skills != nil && e.deps.LLM != nil {
+		go e.refreshWorkingMemoryRecall()
+	}
+	e.loadListenerConfig()
+	e.loadFillerConfig()
 	e.setupTools()
 	e.loadOpeners()
 	e.startFocus(e.ctx)
@@ -706,6 +762,8 @@ func (e *Engine) SetMuted(muted bool, clientEventID string) {
 			e.closeStandby()
 			e.vad.Reset()
 			e.userOpen = false
+			e.stopListener("muted")
+			e.discardFiller("muted")
 			e.patience = 0
 			e.hold = nil
 		}
@@ -761,6 +819,8 @@ func (e *Engine) loop() {
 	defer tick.Stop()
 	defer e.closeASR(true)
 	defer e.closeStandby()
+	defer e.stopListener("session_closed")
+	defer e.discardFiller("session_closed")
 
 	for {
 		select {
@@ -776,6 +836,8 @@ func (e *Engine) loop() {
 			e.maybeEarlyFinal()
 		case <-e.ctrlSig:
 			e.runPosted()
+		case <-e.listenerClock:
+			e.playListenerFrame()
 		case <-tick.C:
 			e.onTick()
 		}
@@ -824,12 +886,17 @@ func (e *Engine) onAudio(pcm []byte) {
 	e.maybeSpeculate()
 	e.maybeSettle()
 	e.maybeCloseOnCallerQuiet()
+	e.maybeReleaseFinalOpener()
+	e.prepareFiller()
 	e.maybeOpenDuringPatience()
+	e.releaseListener()
 }
 
 func (e *Engine) handleDecision(d audio.Decision) {
 	switch d.Kind {
 	case audio.DecisionStarted:
+		e.turnTaking.ackPending = false
+		e.turnTaking.deferred = nil
 		// A guess still unconfirmed here belongs to the utterance before this
 		// one — a new utterance cannot open inside the pause of an old one — and
 		// that utterance did end; only its final transcript is outstanding, and
@@ -890,6 +957,7 @@ func (e *Engine) handleDecision(d audio.Decision) {
 
 	case audio.DecisionStopped:
 		e.userOpen = false
+		e.stopListener("caller_finished")
 		e.patience = 0
 		if e.hold != nil {
 			// The final transcript is now imminent — closing the recognizer is
@@ -948,6 +1016,8 @@ func (e *Engine) handleDecision(d audio.Decision) {
 func (e *Engine) onTick() {
 	e.publishState()
 	e.expireHold()
+	e.settleCallerCue()
+	e.expireCallerWait()
 	e.expireStandby()
 	e.expireFinalWait()
 	e.expireEarlyFinal()
@@ -957,6 +1027,7 @@ func (e *Engine) onTick() {
 	e.judgeUtteranceFocus()
 	e.judgeFocus()
 	e.checkHangupRules("")
+	e.maybeTurnTakingAck()
 	e.maybeDeliver()
 	e.drainDeferred()
 	e.maybeEventResponse()
@@ -1418,7 +1489,7 @@ func (p *speechPipe) speak(text string) bool {
 		p.begun = true
 		synthCtx = provider.WithUrgent(segCtx)
 	}
-	chunks, err := stream.Synthesize(synthCtx, text)
+	chunks, err := stream.Synthesize(synthCtx, textForSynthesis(text))
 	if err != nil {
 		p.e.log.Error("tts synthesize failed", "err", err)
 		p.e.deps.Emit(live.NewError("server_error", "tts_error", err.Error(), ""))
@@ -1769,6 +1840,12 @@ func (e *Engine) abortSpeech() {
 		pipe.Abort()
 	}
 	e.player.Interrupt()
+	// A tool continuation cancelled before playback has no player receipt.
+	// Preserve an explicit silent outcome for its caller-origin timing link.
+	if turn := e.tracker.Current(); turn != nil && turn.continuationOrigin.turnID != "" &&
+		turn.Timings().FirstAudioOut.IsZero() && turn.MarkCompleted() {
+		e.emitMetrics(turn, 0, true)
+	}
 }
 
 // policy is the configured response to a new query arriving mid-answer.
@@ -2080,6 +2157,7 @@ func (e *Engine) expireHold() {
 		// Let go by; cleared by the utterance's final, or a moment after
 		// its close if no final ever comes.
 		if !e.userOpen && time.Now().After(e.hold.until) {
+			e.turnTaking.deferred = nil
 			e.hold = nil
 		}
 		return
@@ -2130,7 +2208,7 @@ func (e *Engine) yieldFloor(bargeIn bool) {
 		// opener was cut and the next fragment got a fresh one — eight times
 		// on the 22:52 call of 10-25, which the owner heard as rushing.
 		e.log.Info("speak: the opener became a backchannel; the caller went on",
-			"turn", t.ID, "opener_ms", t.OpenedMS, "after_ms", time.Since(t.OpenedAt).Milliseconds())
+			"turn", t.ID, "opener_ms", t.openerDurationMS(e.opts.ClientRate), "after_ms", time.Since(t.OpenedAt).Milliseconds())
 		e.cancelBackend()
 		if pipe := e.speech.Load(); pipe != nil {
 			pipe.Abort()
@@ -2174,13 +2252,14 @@ func (e *Engine) resumedWithinOpener(t *Turn) bool {
 		sinceResume = 0
 	}
 	gap := time.Since(t.OpenedAt) - sinceResume
-	return gap < time.Duration(t.OpenedMS+openerBackchannelGraceMS)*time.Millisecond
+	return gap < time.Duration(t.openerDurationMS(e.opts.ClientRate)+openerBackchannelGraceMS)*time.Millisecond
 }
 
 // softInterrupt stops generating further sentences but lets the one already
 // being spoken finish. The generation is not bumped here: the player holds a
 // grace on that turn so the sentence survives the bump the new turn will make.
 func (e *Engine) softInterrupt() {
+	e.retainQuoteRequest(e.tracker.Current())
 	if turn := e.tracker.Current(); turn != nil {
 		e.player.GraceFinishSegment(turn.ID)
 	}
@@ -2192,10 +2271,14 @@ func (e *Engine) softInterrupt() {
 // interrupt is barge-in: stop generating, stop speaking, and let the
 // truncation callback fix history.
 func (e *Engine) interrupt() {
+	e.retainQuoteRequest(e.tracker.Current())
 	e.hasInterrupted = true
 	e.cancelBackend()
 	gen := e.gen.Bump()
 	e.abortSpeech()
+	if e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
+		e.drainPlaybackCompletions(false)
+	}
 	if e.opts.Cfg.Duplex.ResetTTSOnInterrupt {
 		e.resetTTS()
 	}
@@ -2206,6 +2289,16 @@ func (e *Engine) interrupt() {
 // emitAudio hands one chunk of output to the session, which encodes it for the
 // wire in whatever format the client negotiated.
 func (e *Engine) emitAudio(itemID string, pcm []byte, playAt time.Time) {
+	e.outputMu.Lock()
+	defer e.outputMu.Unlock()
+	e.emitPCM(itemID, pcm, playAt)
+}
+
+func (e *Engine) emitPCM(itemID string, pcm []byte, playAt time.Time) {
+	e.emitTrackedPCM(itemID, "", pcm, playAt)
+}
+
+func (e *Engine) emitTrackedPCM(itemID, source string, pcm []byte, playAt time.Time) {
 	ms := audio.PCM16(e.opts.ClientRate).DurationMS(pcm)
 	e.outputMS.Add(int64(ms))
 
@@ -2214,11 +2307,12 @@ func (e *Engine) emitAudio(itemID string, pcm []byte, playAt time.Time) {
 		start = 0
 	}
 	e.deps.Emit(live.OutputAudioDelta{
-		Envelope: live.Envelope{Type: live.ServerOutputAudioDelta},
-		ItemID:   itemID,
-		StartMS:  start,
-		EndMS:    start + int64(ms),
-		PCM:      pcm,
+		Envelope:     live.Envelope{Type: live.ServerOutputAudioDelta},
+		ItemID:       itemID,
+		OpenerSource: source,
+		StartMS:      start,
+		EndMS:        start + int64(ms),
+		PCM:          pcm,
 	})
 }
 
@@ -2359,7 +2453,7 @@ func (e *Engine) emitMetrics(turn *Turn, totalMS int64, truncated bool) {
 		"readout_expected", turn.Readout != "",
 		"first_readout_present", !tm.FirstReadoutOut.IsZero(),
 		"first_readout_ms", ms(tm.FirstReadoutOut),
-		"opener_ms", turn.OpenedMS,
+		"opener_ms", turn.openerDurationMS(e.opts.ClientRate),
 		"end_silence_ms", ev.EndSilenceMS,
 		"asr_final_ms", ev.ASRFinalMS,
 		"turn_start_ms", ev.TurnStartMS,
@@ -2510,11 +2604,15 @@ func (e *Engine) lineSummary() {
 // floor. It is the one place golive speaks and listens at literally the same
 // moment, and it is what a real full-duplex model does for free.
 func (e *Engine) maybeBackchannel() {
+	if e.listenerConfig.Enabled {
+		e.prepareListener()
+		return
+	}
 	d := e.opts.Cfg.Duplex
 	if !e.opts.Backchannel || !d.Backchannel || len(d.BackchannelPhrases) == 0 {
 		return
 	}
-	if !e.userOpen || e.muted || e.speaking.Load() {
+	if !e.userOpen || e.muted || e.speaking.Load() || e.waitingForCallerCue() {
 		return
 	}
 	if time.Since(e.userSince) < time.Duration(d.BackchannelAfterMS)*time.Millisecond {
@@ -2577,7 +2675,7 @@ func (e *Engine) maybeHoldingFiller() {
 	if e.filled || e.delegatedTurn == nil || e.delegatedAt.IsZero() {
 		return
 	}
-	if e.muted || e.userOpen || e.player.Active() {
+	if e.muted || e.userOpen || e.player.Active() || e.waitingForCallerCue() {
 		return
 	}
 	turn := e.delegatedTurn

@@ -26,11 +26,18 @@ import (
 	"time"
 
 	"github.com/chuanmingliu/golive/internal/jinja"
+	"github.com/chuanmingliu/golive/internal/provider"
 )
 
 // Config is where the service keeps its data and how it reaches the things
 // it works with.
 type Config struct {
+	LabelSpoolDir string
+	VikingURL     string
+	VikingAPIKey  string
+	VikingKeysDir string
+	LabelLLM      provider.LLM
+	LabelModel    string
 	// Dir holds everything: the event log, the templates, the rendered
 	// prompts, the token. It is made, and kept, readable by its owner alone.
 	Dir string
@@ -46,6 +53,8 @@ type Config struct {
 	// including /intranet) and overrides the quote-api config's base_url: the
 	// address is the deployment's, the rest of the config the business's.
 	QuoteAPIBase string
+	// SkillsAdminTokenFile enables the same-origin Skills & tools editor.
+	SkillsAdminTokenFile string
 	// Location is the time zone a render's nowDateTime is written in.
 	Location *time.Location
 	Log      *slog.Logger
@@ -56,17 +65,21 @@ type Config struct {
 
 // Service is the running thing.
 type Service struct {
-	cfg     Config
-	log     *slog.Logger
-	events  *Log
-	prompts *Prompts
-	configs *Configs
-	token   string
+	labelResults []memoryRevision
+	labelJobs    labelJobs
+	cfg          Config
+	log          *slog.Logger
+	events       *Log
+	prompts      *Prompts
+	configs      *Configs
+	token        string
 
 	// quoteClient reaches the quotation service (nil: a default).
 	quoteClient *http.Client
 
 	mu       sync.Mutex
+	memory   map[string]*leadMemory
+	leads    map[string]*Lead
 	calls    []CallRecord // newest last
 	dialing  bool
 	greeting string
@@ -145,10 +158,17 @@ func Open(cfg Config) (*Service, error) {
 	if err := os.Chmod(cfg.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("crm: %w", err)
 	}
-	s := &Service{cfg: cfg, log: cfg.Log}
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, registrationDir), 0700); err != nil {
+		return nil, err
+	}
+	s := &Service{cfg: cfg, log: cfg.Log, leads: make(map[string]*Lead), memory: make(map[string]*leadMemory)}
 	s.prompts = &Prompts{dir: cfg.Dir, templates: map[string][]*Template{}, parsed: map[string]*jinja.Template{}}
 	s.configs = &Configs{dir: cfg.Dir, versions: map[string][]*ConfigVersion{}}
 	events, torn, err := OpenLog(cfg.Dir, func(ev Event) error {
+		if ev.Type == "lead.put" && ev.LeadRec != nil {
+			s.leads[ev.LeadRec.ID] = ev.LeadRec
+		}
+		s.applyMemory(ev)
 		s.prompts.apply(ev)
 		s.configs.apply(ev)
 		if ev.Type == "call.placed" && ev.Call != nil {
@@ -189,6 +209,36 @@ func Open(cfg Config) (*Service, error) {
 			return nil, err
 		}
 	}
+	if _, err := s.configs.Get(tools.StreamingGuardName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.StreamingGuardName, []byte(tools.DefaultStreamingGuard), "literal rules for streamed model speech", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
+	if _, err := s.configs.Get(tools.TurnTakingName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.TurnTakingName, []byte(tools.DefaultTurnTaking), "caller phrases that ask for the floor", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
+	if _, err := s.configs.Get(tools.UserPromptName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.UserPromptName, []byte(tools.DefaultUserPrompt), "optional Jinja guidance for the current caller message", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
+	if _, err := s.configs.Get(tools.BackchannelServiceName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.BackchannelServiceName, []byte(tools.DefaultBackchannelService), "Listener acknowledgment prompt and enable switch", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
+	if _, err := s.configs.Get(tools.FillerServiceName, 0); errors.Is(err, ErrNotFound) {
+		if _, err := s.configs.Save(tools.FillerServiceName, []byte(tools.DefaultFillerService), "Turn opener prompt and enable switch", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
 	if _, err := s.configs.Get(tools.OpenersName, 0); errors.Is(err, ErrNotFound) {
 		if _, err := s.configs.Save(tools.OpenersName, []byte(tools.DefaultOpeners), "openers by scenario: what the assistant says at the pause, keyed by the caller's words", "crm"); err != nil {
 			return nil, err
@@ -196,6 +246,17 @@ func Open(cfg Config) (*Service, error) {
 	}
 	if _, err := s.configs.Get(QuoteAPIName, 0); errors.Is(err, ErrNotFound) {
 		if _, err := s.configs.Save(QuoteAPIName, []byte(DefaultQuoteAPI), "no base_url yet: quotes go to the rules", "crm"); err != nil {
+			events.Close()
+			return nil, err
+		}
+	}
+	if _, err := s.configs.Get(labelConfigName, 0); errors.Is(err, ErrNotFound) {
+		task, err := labelTaskConfig(defaultLabelConfig)
+		if err != nil {
+			events.Close()
+			return nil, err
+		}
+		if _, err := s.configs.Save(labelConfigName, task, "transcript labeling schema", "crm"); err != nil {
 			events.Close()
 			return nil, err
 		}
@@ -210,6 +271,7 @@ func Open(cfg Config) (*Service, error) {
 		events.Close()
 		return nil, err
 	}
+	s.startLabelJobs()
 	s.log.Info("crm: open", "dir", cfg.Dir, "events", events.Seq(), "templates", len(s.prompts.templates), "calls", len(s.calls))
 	return s, nil
 }
@@ -560,6 +622,7 @@ func (s *Service) Configs() *Configs { return s.configs }
 
 // Close finishes with the log.
 func (s *Service) Close() error {
+	s.stopLabelJobs()
 	s.stopSelectionWarming()
 	return s.events.Close()
 }
@@ -639,7 +702,7 @@ func (s *Service) Call(ctx context.Context, req CallRequest, by string) (*CallRe
 		return nil, fail(http.StatusBadRequest, "%v", err)
 	}
 	now := time.Now().In(s.cfg.Location)
-	r, err := s.prompts.RenderWith(req.Template, req.Version, vars, now, s.defaults())
+	r, err := s.renderWithMemory(req, vars, now)
 	if err != nil {
 		return nil, renderFailure(err)
 	}
@@ -682,8 +745,8 @@ func (s *Service) Call(ctx context.Context, req CallRequest, by string) (*CallRe
 		return nil, err
 	}
 	rec := CallRecord{At: now, Template: r.Template, Version: r.Version, Render: r.SHA, Chars: r.Chars,
-		Vars: r.Supplied, Undefined: r.Undefined, GreetingChars: len([]rune(greeting)), Lead: req.Lead}
-	callID, dialErr := s.dial(ctx, r.Instructions, greeting)
+		Vars: r.Supplied, Undefined: r.Undefined, GreetingChars: len([]rune(greeting)), Lead: req.Lead, MemorySeqs: r.MemorySeqs}
+	callID, dialErr := s.dial(ctx, r, greeting)
 	rec.CallID, rec.OK = callID, dialErr == nil
 	if dialErr != nil {
 		rec.Error = hideNumbers(dialErr.Error())
@@ -726,13 +789,13 @@ func renderFailure(err error) error {
 // config's phrases into its phrase cache, presenting this service's own
 // token (golive holds it as tools_token_file). The answer is golive's, or
 // why it was not asked.
-func (s *Service) cachePhrases(ctx context.Context) map[string]any {
+func (s *Service) cachePhrases(ctx context.Context, includeProfile bool) map[string]any {
 	if s.cfg.GoliveURL == "" {
 		return map[string]any{"ok": false, "error": "no golive url configured"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	body, _ := json.Marshal(map[string]any{"openers": true})
+	body, _ := json.Marshal(map[string]any{"openers": true, "include_profile_openers": includeProfile})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.GoliveURL, "/")+"/v1/phrases", bytes.NewReader(body))
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -797,12 +860,15 @@ func (s *Service) lockedNumber() (string, error) {
 }
 
 // dial hands the prompt and the opening line to the originator.
-func (s *Service) dial(ctx context.Context, instructions, greeting string) (string, error) {
+func (s *Service) dial(ctx context.Context, render *Rendered, greeting string) (string, error) {
 	to, err := s.lockedNumber()
 	if err != nil {
 		return "", err
 	}
-	body, err := json.Marshal(map[string]string{"to": to, "instructions": instructions, "greeting": greeting})
+	if len(render.MemorySeqs) > 0 && (render.memoryPhone == "" || to != render.memoryPhone) {
+		return "", errors.New("the locked recipient does not match the memory owner")
+	}
+	body, err := json.Marshal(map[string]string{"to": to, "instructions": render.Instructions, "greeting": greeting})
 	if err != nil {
 		return "", err
 	}
@@ -856,6 +922,10 @@ var uiFiles embed.FS
 // carry the token: Authorization: Bearer <token>.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.registerLeadRoutes(mux)
+	s.registerMemoryRoutes(mux)
+	mux.HandleFunc("POST /api/label-schema/preview", s.authed(previewLabelSchema))
+	mux.HandleFunc("POST /api/leads/{id}/labels", s.authed(s.labelTranscript))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "events": s.events.Seq(), "templates": len(s.prompts.List())})
 	})
@@ -910,6 +980,12 @@ func (s *Service) Handler() http.Handler {
 		if err != nil {
 			return renderFailure(err)
 		}
+		if v.Name == labelConfigName {
+			v.Body, err = labelTaskConfig(v.Body)
+			if err != nil {
+				return err
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"config": v})
 		return nil
 	}))
@@ -917,6 +993,23 @@ func (s *Service) Handler() http.Handler {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 		if err != nil {
 			return fail(http.StatusBadRequest, "the config could not be read")
+		}
+		if r.PathValue("name") == labelConfigName {
+			s.labelJobs.taskMu.Lock()
+			defer s.labelJobs.taskMu.Unlock()
+			if prev := r.URL.Query().Get("previous_version"); prev != "" {
+				curr, err := s.configs.Get(labelConfigName, 0)
+				if err != nil {
+					return err
+				}
+				if prev != strconv.Itoa(curr.Version) {
+					return fail(409, "labeling task changed; reload before saving")
+				}
+			}
+			raw, err = labelTaskConfig(raw)
+			if err != nil {
+				return fail(422, "%v", err)
+			}
 		}
 		if r.PathValue("name") == QuotePlansName {
 			if _, err := ParseQuotePlans(raw); err != nil {
@@ -930,6 +1023,26 @@ func (s *Service) Handler() http.Handler {
 		}
 		if r.PathValue("name") == tools.SilenceReactionName {
 			if _, err := tools.ParseSilenceReaction(raw); err != nil {
+				return fail(http.StatusBadRequest, "%v", err)
+			}
+		}
+		if r.PathValue("name") == tools.StreamingGuardName {
+			if _, err := tools.ParseStreamingGuard(raw); err != nil {
+				return fail(http.StatusBadRequest, "%v", err)
+			}
+		}
+		if r.PathValue("name") == tools.TurnTakingName {
+			if _, err := tools.ParseTurnTaking(raw); err != nil {
+				return fail(http.StatusBadRequest, "%v", err)
+			}
+		}
+		if r.PathValue("name") == tools.UserPromptName {
+			if _, err := tools.ParseUserPrompt(raw); err != nil {
+				return fail(http.StatusBadRequest, "%v", err)
+			}
+		}
+		if r.PathValue("name") == tools.BackchannelServiceName || r.PathValue("name") == tools.FillerServiceName {
+			if _, err := tools.ParseBackchannelService(raw); err != nil {
 				return fail(http.StatusBadRequest, "%v", err)
 			}
 		}
@@ -966,13 +1079,23 @@ func (s *Service) Handler() http.Handler {
 			}
 			return err
 		}
+		if v.Name == labelConfigName {
+			if err := s.syncLabelSwitch(); err != nil {
+				return err
+			}
+		}
 		s.log.Info("crm: config saved", "config", v.Name, "version", v.Version, "sha", v.SHA, "by", who(r))
 		out := map[string]any{"config": v}
-		if v.Name == tools.OpenersName {
+		warmFiller := false
+		if v.Name == tools.FillerServiceName {
+			cfg, _ := tools.ParseBackchannelService(v.Body)
+			warmFiller = cfg.Enabled
+		}
+		if v.Name == tools.OpenersName || warmFiller {
 			// The owner clicked save: the phrases are synthesized into
 			// golive's cache now, so the next turn that fits a scenario opens
 			// with one at the pause (the owner, 11:27 on 10-27).
-			out["cached"] = s.cachePhrases(r.Context())
+			out["cached"] = s.cachePhrases(r.Context(), warmFiller)
 		}
 		writeJSON(w, http.StatusOK, out)
 		return nil
@@ -1070,7 +1193,7 @@ func (s *Service) Handler() http.Handler {
 		if err != nil {
 			return fail(http.StatusBadRequest, "%v", err)
 		}
-		out, err := s.prompts.RenderWith(req.Template, req.Version, vars, time.Now().In(s.cfg.Location), s.defaults())
+		out, err := s.renderWithMemory(req, vars, time.Now().In(s.cfg.Location))
 		if err != nil {
 			return renderFailure(err)
 		}
@@ -1132,6 +1255,9 @@ func (s *Service) Handler() http.Handler {
 		_, _ = io.WriteString(w, text)
 		return nil
 	}))
+	if s.cfg.SkillsAdminTokenFile != "" {
+		s.registerSkillsPanel(mux, skillsPanelBase)
+	}
 	// The panel: a page over this API, served from the copy built in. The
 	// files are public; everything they ask for carries the token.
 	if sub, err := fs.Sub(uiFiles, "ui"); err == nil {

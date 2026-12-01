@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chuanmingliu/golive/internal/jinja"
+	"github.com/chuanmingliu/golive/internal/motorcatalog"
 )
 
 // QuoteSpeech is what the assistant says around a quotation, edited on the
@@ -29,11 +30,13 @@ import (
 //	                posthook; empty leaves the figures to the model
 //	posthook_status the result status the posthook and template are for
 type QuoteSpeech struct {
-	Version        int    `json:"version,omitempty"`
-	Prehook        string `json:"prehook"`
-	Posthook       string `json:"posthook"`
-	Template       string `json:"template,omitempty"`
-	PosthookStatus string `json:"posthook_status,omitempty"`
+	Version int `json:"version,omitempty"`
+	// ConfirmRevisions collects follow-up selection changes before pricing them.
+	ConfirmRevisions bool   `json:"confirm_revisions,omitempty"`
+	Prehook          string `json:"prehook"`
+	Posthook         string `json:"posthook"`
+	Template         string `json:"template,omitempty"`
+	PosthookStatus   string `json:"posthook_status,omitempty"`
 	// CompareTemplate reads a result that compares several options
 	// (`variants`: label, change, lines, total, diff, diff_abs, more, same, error) —
 	// organized around what changes and by how much, instead of the
@@ -192,6 +195,18 @@ func FetchQuoteSpeech(base, token string, timeout time.Duration) (QuoteSpeech, e
 // Results lacking authoritative lines remain available to the model as missing
 // data; total differences are never used to fabricate a per-coverage amount.
 func comparisonPremiumDetails(vars map[string]any) {
+	aliases := map[string]string{}
+	for _, entry := range motorcatalog.Entries() {
+		for _, alias := range entry.Aliases {
+			aliases[alias] = entry.Name
+		}
+	}
+	canonical := func(name string) string {
+		if full, ok := aliases[name]; ok {
+			return full
+		}
+		return name
+	}
 	variants, _ := vars["variants"].([]any)
 	for _, raw := range variants {
 		v, ok := raw.(map[string]any)
@@ -207,7 +222,7 @@ func comparisonPremiumDetails(vars map[string]any) {
 		if values, ok := v["skipped"].([]any); ok {
 			for _, value := range values {
 				if name, ok := value.(string); ok {
-					skipped[name] = true
+					skipped[canonical(name)] = true
 				}
 			}
 		}
@@ -225,7 +240,8 @@ func comparisonPremiumDetails(vars map[string]any) {
 			validAmount := false
 			for _, rawLine := range lines {
 				line, ok := rawLine.(map[string]any)
-				if !ok || line["coverage"] != name {
+				coverage, _ := line["coverage"].(string)
+				if !ok || canonical(coverage) != canonical(name) {
 					continue
 				}
 				count++
@@ -236,7 +252,7 @@ func comparisonPremiumDetails(vars map[string]any) {
 				amount = premium
 				validAmount = true
 			}
-			if count == 1 && validAmount && !skipped[name] {
+			if count == 1 && validAmount && !skipped[canonical(name)] {
 				parts = append(parts, fmt.Sprintf("%s保费%.0f元", name, math.Round(amount)))
 			} else {
 				parts = append(parts, name+"单项保费未返回")

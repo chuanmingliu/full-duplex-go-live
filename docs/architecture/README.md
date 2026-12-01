@@ -22,8 +22,11 @@ This documentation describes `codex/telephony-latency` at **9547d22**, inspected
 | [Optional backchannel detector](../services/backchannel-detector.md) | ThinkPad CPU observer added 2 November 2026; original backchannel controller remains the default, no live-control hook |
 | [6. Simulator and model lab](06-simulator-and-model-lab.md) | Synthetic customer, Talker, edge models and diagnostic tools |
 | [10. Quotation and working memory](10-quotation-working-memory.md) | Tool schemas, confirmed revisions, previews, patch semantics and result reconciliation |
+| [15. MCP events in a quotation call](15-mcp-quotation-events.md) | Signed callback delivery, caller speech during pricing, and template selection for replacements and comparisons |
 
 Each component has its own section with responsibility, deployment boundary, location, inputs, outputs, operation, limitations and implementation/runbook links. The explorer contains the same component descriptions. Select a view and a node to highlight its incoming and outgoing relationships. The whole-system view also shows the other connections faintly. Source links in the explorer point to the inspected commit; Markdown links open the local checkout.
+
+For the CRM scheduling extension deployed in November 2026, see the save-triggered registration flow and the separate minute-based dispatcher. [Scheduled outbound calls](../services/scheduled-outbound-calls.md)
 
 ## System at a glance
 

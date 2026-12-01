@@ -19,6 +19,7 @@ import (
 	"github.com/chuanmingliu/golive/internal/provider"
 	_ "github.com/chuanmingliu/golive/internal/provider/deepseek"
 	"github.com/chuanmingliu/golive/internal/provider/mock"
+	"github.com/chuanmingliu/golive/internal/requestlog"
 	"github.com/chuanmingliu/golive/internal/skillsmcp"
 	"github.com/chuanmingliu/golive/internal/tools"
 )
@@ -33,15 +34,18 @@ const skillsSyntheticPrompt = `你是小翠，正在进行纯模拟的中文车�
 客户咨询保险生效时间时，回答以保单载明的时间为准。`
 
 type modelProbeCall struct {
+	SkillHeadings  []string            `json:"skill_headings,omitempty"`
 	Slot           bool                `json:"skill_slot,omitempty"`
 	OriginalPrompt bool                `json:"original_prompt_preserved,omitempty"`
 	Request        string              `json:"rendered_user_request,omitempty"`
 	Recovery       bool                `json:"recovery_policy,omitempty"`
+	QuoteOutputs   []string            `json:"quote_outputs,omitempty"`
 	Calls          []provider.ToolCall `json:"calls,omitempty"`
 	Guides         []skillOutput       `json:"guidance,omitempty"`
 	Text           string              `json:"text,omitempty"`
 	Error          bool                `json:"error,omitempty"`
 	Elapsed        float64             `json:"elapsed_ms"`
+	Started        time.Time           `json:"started_at"`
 	FirstText      time.Time           `json:"first_text_at,omitempty"`
 	done           time.Time
 }
@@ -55,10 +59,20 @@ type modelProbe struct {
 
 func (p *modelProbe) Name() string { return p.inner.Name() }
 func (p *modelProbe) Stream(ctx context.Context, req provider.LLMRequest) (<-chan provider.LLMDelta, error) {
-	entry := &modelProbeCall{}
+	if requestlog.ScopeFrom(ctx).Purpose == "working_memory_recall" {
+		return p.inner.Stream(ctx, req)
+	}
+	entry := &modelProbeCall{Started: time.Now()}
 	if len(req.Messages) > 0 {
 		entry.Slot = strings.Contains(req.Messages[0].Content, "<additional_skill_instructions>")
 		entry.OriginalPrompt = p.originalPrompt != "" && strings.HasPrefix(req.Messages[0].Content, strings.TrimSpace(p.originalPrompt))
+		if entry.Slot {
+			for _, name := range []string{"motor-quotation", "wechat-service-notification"} {
+				if strings.Contains(req.Messages[0].Content, "\n### "+name+"\n\n") {
+					entry.SkillHeadings = append(entry.SkillHeadings, name)
+				}
+			}
+		}
 	}
 	for _, m := range req.Messages {
 		if m.Role == provider.RoleUser {
@@ -66,6 +80,9 @@ func (p *modelProbe) Stream(ctx context.Context, req provider.LLMRequest) (<-cha
 		}
 		if m.Role == provider.RoleSystem && strings.Contains(m.Content, "上一轮回答被来电人打断") {
 			entry.Recovery = true
+		}
+		if m.Role == provider.RoleTool && m.Name == "quote_total" {
+			entry.QuoteOutputs = append(entry.QuoteOutputs, m.Content)
 		}
 		if m.Name == skillsmcp.ToolName {
 			var guide skillOutput
@@ -127,6 +144,7 @@ type realSkillRow struct {
 	QuoteStartMS      float64           `json:"quote_start_ms,omitempty"`
 	InterruptCutoffMS float64           `json:"interruption_cutoff_ms,omitempty"`
 	Trace             []*modelProbeCall `json:"trace"`
+	ResponseText      string            `json:"response_text,omitempty"`
 	Memory            json.RawMessage   `json:"final_memory"`
 	Quotes            []tools.Request   `json:"quote_requests,omitempty"`
 	Checks            map[string]bool   `json:"checks"`
@@ -205,8 +223,15 @@ func (s *realSkillSession) observeTurn(t *testing.T, scenario, mode string, acti
 		}
 		s.c.mu.Unlock()
 		s.p.mu.Lock()
-		quiet := len(s.p.trace) > startTrace && len(s.p.trace[len(s.p.trace)-1].Calls) == 0 && !s.p.trace[len(s.p.trace)-1].done.IsZero() && time.Since(s.p.trace[len(s.p.trace)-1].done) > 350*time.Millisecond
+		quiet := len(s.p.trace) > startTrace && !s.p.trace[len(s.p.trace)-1].done.IsZero() && time.Since(s.p.trace[len(s.p.trace)-1].done) > 350*time.Millisecond
 		s.p.mu.Unlock()
+		if quiet {
+			settled := make(chan bool, 1)
+			s.e.post(func() {
+				settled <- !s.e.player.Speaking() && s.e.player.PendingMS() == 0 && s.e.backendPending.Load() == 0 && len(s.e.pending) == 0 && len(s.e.continuations) == 0 && (s.e.tools == nil || (len(s.e.tools.tasks) == 0 && len(s.e.tools.deliveries) == 0))
+			})
+			quiet = <-settled
+		}
 		if row.AudioMS > 0 && quiet {
 			row.Checks["model_chain_completed"] = true
 			break
@@ -218,6 +243,19 @@ func (s *realSkillSession) observeTurn(t *testing.T, scenario, mode string, acti
 	b, _ := json.Marshal(s.p.trace[startTrace:])
 	_ = json.Unmarshal(b, &row.Trace)
 	s.p.mu.Unlock()
+	s.c.mu.Lock()
+	for i, event := range s.c.events {
+		if s.c.at[i].Before(began) {
+			continue
+		}
+		if envelope, ok := event.(live.ResponseEventEnvelope); ok {
+			var delta struct{ Type, Delta string }
+			if json.Unmarshal(envelope.Event, &delta) == nil && delta.Type == "response.output_text.delta" {
+				row.ResponseText += delta.Delta
+			}
+		}
+	}
+	s.c.mu.Unlock()
 	for _, step := range row.Trace {
 		if !step.FirstText.IsZero() && row.TextMS == 0 {
 			row.TextMS = float64(step.FirstText.Sub(began).Microseconds()) / 1000

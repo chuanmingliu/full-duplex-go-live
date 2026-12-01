@@ -153,18 +153,22 @@ func (e *Engine) quotePlanVersion(tool string) int {
 	}
 	return 0
 }
-func (e *Engine) quoteCatalogText() string {
+func (e *Engine) activeQuoteBrief() (tools.QuoteBrief, bool) {
 	if e.tools == nil || e.tools.quoteBrief == nil {
-		return tools.QuoteCatalogGuidance + tools.QuoteCatalogUnavailable
+		return tools.QuoteBrief{}, false
 	}
 	raw, _ := e.memorySnapshot()
 	var m struct {
 		Plan string `json:"quote_plan"`
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &m) != nil {
-		return tools.QuoteCatalogGuidance + tools.QuoteCatalogUnavailable
+		return tools.QuoteBrief{}, false
 	}
-	b, ok := e.tools.quoteBrief.ForPlan(m.Plan)
+	return e.tools.quoteBrief.ForPlan(m.Plan)
+}
+
+func (e *Engine) quoteCatalogText() string {
+	b, ok := e.activeQuoteBrief()
 	if !ok {
 		return tools.QuoteCatalogGuidance + tools.QuoteCatalogUnavailable
 	}

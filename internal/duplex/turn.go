@@ -71,6 +71,12 @@ type Turn struct {
 	skillScope string
 	// skillPending is owned by the engine loop, like pending tool responses.
 	skillPending int
+	// Immutable provenance for synchronous tool speech; inherited across its chain.
+	continuationOrigin taskOrigin
+	// A generated quote acknowledgment finishes naturally unless the caller interrupts.
+	waitingTask string
+	// Loop-owned, set only when this caller request has reached the revision tool.
+	quoteRevisionHandled bool
 
 	// Transcript is the user text this revision was generated from.
 	Transcript string
@@ -102,12 +108,18 @@ type Turn struct {
 	Opening  string
 	// Readout is a deterministic tool-result prefix, separate from its
 	// optional posthook so only the figures establish readout output.
-	Readout     string
-	QuoteResult bool
+	Readout string
+	// quoteDelivery binds playback accounting to the result seen by this turn.
+	quoteDelivery      *quoteDelivery
+	quoteDeliveryEpoch int
+	quoteClarification bool
+	QuoteResult        bool
 	// Opened is the opener the engine said for this turn at the pause, before
 	// the model's first clause; the pipe says it once. OpenedMS is its audio.
-	Opened   string
-	OpenedMS int64
+	openerCoveredByListener bool // engine loop owns the release decision
+	Opened                  string
+	OpenedMS                int64
+	streamedOpenerBytes     atomic.Int64
 	// OpenerPlanned is the opener chosen when the answer was begun (so the
 	// model can be told to continue from it); said at the pause by sayOpener.
 	OpenerPlanned string
@@ -394,6 +406,15 @@ func (t *Turn) stamp(field *time.Time) {
 	t.mu.Unlock()
 }
 
+func (t *Turn) openerDurationMS(rate int) int64 {
+	if rate > 0 {
+		if n := t.streamedOpenerBytes.Load(); n > 0 {
+			return n * 1000 / (2 * int64(rate))
+		}
+	}
+	return t.OpenedMS
+}
+
 // InheritOpener carries an opener said under an earlier revision of this
 // turn over to this one: the phrase, its length and the stamps of its audio
 // (first segment, first audio, first audio out). Without the stamps the
@@ -408,6 +429,7 @@ func (t *Turn) InheritOpener(from *Turn) {
 	seg, aud, out := from.firstSegment, from.firstAudio, from.firstAudioOut
 	from.mu.Unlock()
 	t.mu.Lock()
+	t.streamedOpenerBytes.Store(from.streamedOpenerBytes.Load())
 	t.Opened, t.OpenedMS, t.OpenedAt, t.OpenerPlanned = from.Opened, from.OpenedMS, from.OpenedAt, from.Opened
 	if t.firstSegment.IsZero() {
 		t.firstSegment = seg

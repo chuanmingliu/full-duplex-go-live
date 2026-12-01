@@ -763,7 +763,7 @@ func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
 	switch what {
 	case "":
 		writeJSON(w, http.StatusOK, map[string]any{
-			"call":          s.withFillerEvidence(s.withLatencyEvidence(c)),
+			"call":          s.withQuotationEvents(s.withFillerEvidence(s.withLatencyEvidence(conversationInOrder(c)))),
 			"target_ms":     TargetMS,
 			"repo_url":      s.cfg.RepoURL,
 			"audio":         s.audioOf(c),
@@ -814,7 +814,7 @@ func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("download") != "" {
 			w.Header().Set("Content-Disposition", `attachment; filename="`+fileStem(c)+`.txt"`)
 		}
-		_, _ = io.WriteString(w, TranscriptText(s.withLatencyEvidence(c)))
+		_, _ = io.WriteString(w, TranscriptText(s.withLatencyEvidence(conversationInOrder(c))))
 	case "peaks":
 		rec, err := s.recording(c)
 		if err != nil {
