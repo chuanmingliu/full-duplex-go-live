@@ -1,0 +1,461 @@
+{
+  "tool_calls": [
+    {
+      "at": "2026-11-30T20:43:25.936+08:00",
+      "arguments": {
+        "config": {
+          "三者险": "200万"
+        }
+      }
+    },
+    {
+      "at": "2026-11-30T20:43:28.312+08:00",
+      "arguments": {
+        "configs": [
+          {
+            "三者险": "300万"
+          }
+        ]
+      }
+    }
+  ],
+  "prompt_audit": {
+    "assistant_instructions": [
+      "你叫小翠，是电话车险客服。根据客户实际说出的险种和保额报价。听不清具体保额先询问，不要猜测。",
+      "客户说清楚保额并要求报价时，立即调用 quote_total，将客户说的险种和保额填入 config。保额用万为单位的阿拉伯数字加万字。客户要求比较，调用 quote_total，configs 只传新增选项。不要自行计算价格。等待期间自然回答其他问题。系统读出金额后别再重复。",
+      "您好，请问需要什么帮助？"
+    ],
+    "tool_description": "为客户实际指定的险种和保额报价，比较时传新增选项。",
+    "tool_parameters": {
+      "type": "object",
+      "properties": {
+        "config": {
+          "type": "object",
+          "description": "险种名称到客户指定保额的映射"
+        },
+        "configs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "客户要比较的其他险种配置"
+        }
+      }
+    }
+  },
+  "recording_start": "2026-11-30T20:43:21.0298742+08:00",
+  "caller_asr": [
+    {
+      "text": "您好。",
+      "at": "2026-11-30T20:43:22.059+08:00"
+    },
+    {
+      "text": "您好。",
+      "at": "2026-11-30T20:43:22.214+08:00"
+    },
+    {
+      "text": "两百万三者险。",
+      "at": "2026-11-30T20:43:24.403+08:00"
+    },
+    {
+      "text": "两百万三者险，帮我报价。",
+      "at": "2026-11-30T20:43:25.445+08:00"
+    },
+    {
+      "text": "两百万三者险，帮我报价。",
+      "at": "2026-11-30T20:43:25.614+08:00"
+    },
+    {
+      "text": "再和三百万比一下。",
+      "at": "2026-11-30T20:43:27.897+08:00"
+    },
+    {
+      "text": "再和三百万比一下。",
+      "at": "2026-11-30T20:43:28.074+08:00"
+    },
+    {
+      "text": "你叫什么？",
+      "at": "2026-11-30T20:43:30.277+08:00"
+    },
+    {
+      "text": "你叫什么？",
+      "at": "2026-11-30T20:43:30.453+08:00"
+    },
+    {
+      "text": "谢谢。",
+      "at": "2026-11-30T20:43:52.659+08:00"
+    },
+    {
+      "text": "谢谢，再见。",
+      "at": "2026-11-30T20:43:53.166+08:00"
+    },
+    {
+      "text": "谢谢，再见。",
+      "at": "2026-11-30T20:43:53.298+08:00"
+    }
+  ],
+  "case": "spoken-comparison",
+  "call": "out-mx39e49m-240a",
+  "run": "sim-a869672b785a6416a07e69c5",
+  "session": "sess_b1a596daeb1745f6be3b97c6",
+  "rate": 16000,
+  "phase": "completed",
+  "termination": "remote_hangup",
+  "actions": [
+    {
+      "id": "ask",
+      "result": "requested",
+      "at_ms": 41854
+    },
+    {
+      "id": "ask",
+      "result": "started",
+      "at_ms": 41854
+    },
+    {
+      "id": "ask",
+      "result": "completed",
+      "at_ms": 43906
+    },
+    {
+      "id": "compare",
+      "result": "requested",
+      "at_ms": 44954
+    },
+    {
+      "id": "compare",
+      "result": "started",
+      "at_ms": 44954
+    },
+    {
+      "id": "compare",
+      "result": "completed",
+      "at_ms": 46386
+    },
+    {
+      "id": "name",
+      "result": "requested",
+      "at_ms": 48153
+    },
+    {
+      "id": "name",
+      "result": "started",
+      "at_ms": 48153
+    },
+    {
+      "id": "name",
+      "result": "completed",
+      "at_ms": 48792
+    },
+    {
+      "id": "finish",
+      "result": "requested",
+      "at_ms": 70554
+    },
+    {
+      "id": "finish",
+      "result": "started",
+      "at_ms": 70554
+    },
+    {
+      "id": "finish",
+      "result": "completed",
+      "at_ms": 71630
+    }
+  ],
+  "history": {
+    "expires": "2026-11-30T21:13:20.199506833+08:00",
+    "history": [
+      {
+        "at": "2026-11-30T20:43:20.200092468+08:00",
+        "action": "subscribed",
+        "detail": "quotation.ready"
+      },
+      {
+        "at": "2026-11-30T20:43:20.200469705+08:00",
+        "action": "subscribed",
+        "detail": "quotation.failed"
+      },
+      {
+        "at": "2026-11-30T20:43:25.937659039+08:00",
+        "action": "caller intent",
+        "detail": "revision 1 · template"
+      },
+      {
+        "at": "2026-11-30T20:43:25.937672004+08:00",
+        "action": "pricing started",
+        "detail": "23339c4f-11f1-48bd-9b1b-2d86c0a734f2 · 三者险200万 · 5783 ms"
+      },
+      {
+        "at": "2026-11-30T20:43:28.312941646+08:00",
+        "action": "caller intent",
+        "detail": "revision 2 · compare_template"
+      },
+      {
+        "at": "2026-11-30T20:43:28.312953191+08:00",
+        "action": "pricing started",
+        "detail": "d0cd3273-b40f-43ef-a68c-8c5db4fe88ac · 三者险300万 · 7928 ms"
+      },
+      {
+        "at": "2026-11-30T20:43:31.720995428+08:00",
+        "action": "callback received",
+        "detail": "quotation.ready · 23339c4f-11f1-48bd-9b1b-2d86c0a734f2"
+      },
+      {
+        "at": "2026-11-30T20:43:36.244283249+08:00",
+        "action": "callback received",
+        "detail": "quotation.ready · d0cd3273-b40f-43ef-a68c-8c5db4fe88ac"
+      },
+      {
+        "at": "2026-11-30T20:43:36.244438903+08:00",
+        "action": "eligible readout",
+        "detail": "compare_template · 现在这个方案一共1450元。三者险300万一共1700元，多250元。"
+      },
+      {
+        "at": "2026-11-30T20:43:44.843744857+08:00",
+        "action": "playback completed",
+        "detail": "item_9 · 保费给您计算好了，现在这个方案一共1450元。三者险300万一共1700元，多250元。您看这个方案可以吗？"
+      },
+      {
+        "at": "2026-11-30T20:43:56.133634988+08:00",
+        "action": "call closed",
+        "detail": "out-mx39e49m-240a"
+      }
+    ],
+    "pricing_jobs": 2,
+    "run": "sim-ea32e2b8-114e-4073-857f-3146a741180c"
+  },
+  "engine": [
+    {
+      "msg": "tools: task submitted",
+      "task": "t1"
+    },
+    {
+      "msg": "tools: task submitted",
+      "task": "t2"
+    },
+    {
+      "msg": "tools: task result",
+      "task": "t2",
+      "total": "1450",
+      "status": "quote"
+    },
+    {
+      "msg": "tools: delivering a task's result",
+      "task": "t2",
+      "interrupting": "false"
+    }
+  ],
+  "output_segments": [
+    {
+      "text": "您好，请问需要什么帮助？",
+      "at": "2026-11-30T20:43:21.589141925+08:00"
+    },
+    {
+      "text": "您好，",
+      "at": "2026-11-30T20:43:22.574845042+08:00"
+    },
+    {
+      "text": "这里是电话车险客服，请问有什么可以帮您？",
+      "at": "2026-11-30T20:43:23.133469042+08:00"
+    },
+    {
+      "text": "我查一下。",
+      "at": "2026-11-30T20:43:26.573281046+08:00"
+    },
+    {
+      "text": "我查一下。",
+      "at": "2026-11-30T20:43:28.713003579+08:00"
+    },
+    {
+      "text": "我叫小翠，",
+      "at": "2026-11-30T20:43:30.749906358+08:00"
+    },
+    {
+      "text": "是您的车险客服。两个报价还在计算中，一会儿就出结果。",
+      "at": "2026-11-30T20:43:31.447843358+08:00"
+    },
+    {
+      "text": "保费给您计算好了，",
+      "at": "2026-11-30T20:43:36.410441638+08:00"
+    },
+    {
+      "text": "现在这个方案一共1450元。三者险300万一共1700元，多250元。",
+      "at": "2026-11-30T20:43:38.120883085+08:00"
+    },
+    {
+      "text": "您看这个方案可以吗？",
+      "at": "2026-11-30T20:43:43.542757085+08:00"
+    },
+    {
+      "text": "再见，",
+      "at": "2026-11-30T20:43:53.65576488+08:00"
+    },
+    {
+      "text": "祝您生活愉快。",
+      "at": "2026-11-30T20:43:54.09070188+08:00"
+    }
+  ],
+  "timeline": [
+    {
+      "event": "assistant playback",
+      "detail": "您好，请问需要什么帮助？",
+      "seconds": 0.559
+    },
+    {
+      "event": "caller ASR",
+      "detail": "您好。",
+      "seconds": 1.029
+    },
+    {
+      "event": "caller ASR",
+      "detail": "您好。",
+      "seconds": 1.184
+    },
+    {
+      "event": "assistant playback",
+      "detail": "您好，",
+      "seconds": 1.545
+    },
+    {
+      "event": "assistant playback",
+      "detail": "这里是电话车险客服，请问有什么可以帮您？",
+      "seconds": 2.104
+    },
+    {
+      "event": "caller ASR",
+      "detail": "两百万三者险。",
+      "seconds": 3.373
+    },
+    {
+      "event": "caller ASR",
+      "detail": "两百万三者险，帮我报价。",
+      "seconds": 4.415
+    },
+    {
+      "event": "caller ASR",
+      "detail": "两百万三者险，帮我报价。",
+      "seconds": 4.584
+    },
+    {
+      "event": "caller intent",
+      "detail": "revision 1 · template",
+      "seconds": 4.908
+    },
+    {
+      "event": "pricing started",
+      "detail": "23339c4f-11f1-48bd-9b1b-2d86c0a734f2 · 三者险200万 · 5783 ms",
+      "seconds": 4.908
+    },
+    {
+      "event": "assistant playback",
+      "detail": "我查一下。",
+      "seconds": 5.543
+    },
+    {
+      "event": "caller ASR",
+      "detail": "再和三百万比一下。",
+      "seconds": 6.867
+    },
+    {
+      "event": "caller ASR",
+      "detail": "再和三百万比一下。",
+      "seconds": 7.044
+    },
+    {
+      "event": "caller intent",
+      "detail": "revision 2 · compare_template",
+      "seconds": 7.283
+    },
+    {
+      "event": "pricing started",
+      "detail": "d0cd3273-b40f-43ef-a68c-8c5db4fe88ac · 三者险300万 · 7928 ms",
+      "seconds": 7.283
+    },
+    {
+      "event": "assistant playback",
+      "detail": "我查一下。",
+      "seconds": 7.683
+    },
+    {
+      "event": "caller ASR",
+      "detail": "你叫什么？",
+      "seconds": 9.247
+    },
+    {
+      "event": "caller ASR",
+      "detail": "你叫什么？",
+      "seconds": 9.423
+    },
+    {
+      "event": "assistant playback",
+      "detail": "我叫小翠，",
+      "seconds": 9.72
+    },
+    {
+      "event": "assistant playback",
+      "detail": "是您的车险客服。两个报价还在计算中，一会儿就出结果。",
+      "seconds": 10.418
+    },
+    {
+      "event": "callback received",
+      "detail": "quotation.ready · 23339c4f-11f1-48bd-9b1b-2d86c0a734f2",
+      "seconds": 10.691
+    },
+    {
+      "event": "callback received",
+      "detail": "quotation.ready · d0cd3273-b40f-43ef-a68c-8c5db4fe88ac",
+      "seconds": 15.214
+    },
+    {
+      "event": "eligible readout",
+      "detail": "compare_template · 现在这个方案一共1450元。三者险300万一共1700元，多250元。",
+      "seconds": 15.215
+    },
+    {
+      "event": "assistant playback",
+      "detail": "保费给您计算好了，",
+      "seconds": 15.381
+    },
+    {
+      "event": "assistant playback",
+      "detail": "现在这个方案一共1450元。三者险300万一共1700元，多250元。",
+      "seconds": 17.091
+    },
+    {
+      "event": "assistant playback",
+      "detail": "您看这个方案可以吗？",
+      "seconds": 22.513
+    },
+    {
+      "event": "playback completed",
+      "detail": "item_9 · 保费给您计算好了，现在这个方案一共1450元。三者险300万一共1700元，多250元。您看这个方案可以吗？",
+      "seconds": 23.814
+    },
+    {
+      "event": "caller ASR",
+      "detail": "谢谢。",
+      "seconds": 31.629
+    },
+    {
+      "event": "caller ASR",
+      "detail": "谢谢，再见。",
+      "seconds": 32.136
+    },
+    {
+      "event": "caller ASR",
+      "detail": "谢谢，再见。",
+      "seconds": 32.268
+    },
+    {
+      "event": "assistant playback",
+      "detail": "再见，",
+      "seconds": 32.626
+    },
+    {
+      "event": "assistant playback",
+      "detail": "祝您生活愉快。",
+      "seconds": 33.061
+    }
+  ]
+}
