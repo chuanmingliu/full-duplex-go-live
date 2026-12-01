@@ -78,6 +78,12 @@ func (e *Engine) confirmationTool(t tools.Tool, c provider.ToolCall) tools.Tool 
 	return t
 }
 
+// A first quotation often hits the prefetched plan. Even with no configured
+// prehook, give the result a chance to arrive before generating waiting speech.
+func (e *Engine) waitBeforeTaskAck(t tools.Tool, c provider.ToolCall) bool {
+	return t.Ack != "" || c.Name == "quote_total" && (!e.hasQuotedSelection() || e.confirmsQuoteRevisions() && confirmedQuoteCall(c))
+}
+
 func confirmedQuoteCall(c provider.ToolCall) bool {
 	var args struct {
 		Action string `json:"revision_action"`

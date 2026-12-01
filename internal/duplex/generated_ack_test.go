@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/chuanmingliu/golive/internal/provider"
 	"github.com/chuanmingliu/golive/internal/provider/mock"
 	"log/slog"
 	"strings"
@@ -26,6 +27,20 @@ func TestSilentContinuationCancellationEmitsOneMetric(t *testing.T) {
 	if strings.Count(text, "turn: response latency") != 1 ||
 		!strings.Contains(text, "first_audio_present=false") || !strings.Contains(text, "truncated=true") {
 		t.Fatal(text)
+	}
+}
+
+func TestFirstQuoteWithoutPrehookUsesReadyResultGrace(t *testing.T) {
+	e, _, task, _ := newAckHandoffTest(t)
+	tool := task.Tool
+	tool.Ack = ""
+	call := provider.ToolCall{Name: "quote_total", Arguments: "{}"}
+	if !e.waitBeforeTaskAck(tool, call) {
+		t.Fatal("first quote bypassed ready-result grace")
+	}
+	e.tools.quotedSelection = true
+	if e.waitBeforeTaskAck(tool, call) {
+		t.Fatal("ordinary later request changed acknowledgment policy")
 	}
 }
 

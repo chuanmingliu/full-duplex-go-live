@@ -474,7 +474,7 @@ func (e *Engine) onServerCalls(job backendJob, calls []provider.ToolCall) {
 			out, taskID, coalesced := e.submitTask(job, c, t)
 			p.outputs[c.ID] = out
 			p.noteCoalescedCall(c.ID, coalesced)
-			if taskID != "" && (t.Ack != "" || e.confirmsQuoteRevisions() && confirmedQuoteCall(c)) && p.scriptedTask == "" {
+			if taskID != "" && e.waitBeforeTaskAck(t, c) && p.scriptedTask == "" {
 				p.scriptedTask = taskID
 				p.generatedAck = t.Ack == ""
 				// Keep configured wording in the phrase cache. Confirmed
@@ -1258,7 +1258,7 @@ func (e *Engine) onServerCallsAmong(job backendJob, mine, theirs []provider.Tool
 			out, taskID, coalesced := e.submitTask(job, c, t)
 			p.outputs[c.ID] = out
 			p.noteCoalescedCall(c.ID, coalesced)
-			if taskID != "" && (t.Ack != "" || e.confirmsQuoteRevisions() && confirmedQuoteCall(c)) && p.scriptedTask == "" {
+			if taskID != "" && e.waitBeforeTaskAck(t, c) && p.scriptedTask == "" {
 				p.scriptedTask = taskID
 				p.generatedAck = t.Ack == ""
 				p.scripted = t.Ack
