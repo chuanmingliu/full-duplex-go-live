@@ -1286,12 +1286,16 @@ func (c *compareQuote) Execute(ctx context.Context, t tools.Tool, req tools.Requ
 // around the differences, after which the plan in memory is still the
 // current one (the owner, 10:07 on 10-28).
 func TestSeveralOptionsAreReadOutAsOneComparison(t *testing.T) {
+	speech, err := json.Marshal(scriptedQuoteSpeech(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/configs/quote-speech" {
 			w.WriteHeader(404)
 			return
 		}
-		_, _ = w.Write([]byte(`{"config":{"name":"quote-speech","version":2,"body":` + tools.DefaultQuoteSpeech + `}}`))
+		_, _ = w.Write([]byte(`{"config":{"name":"quote-speech","version":2,"body":` + string(speech) + `}}`))
 	}))
 	t.Cleanup(svc.Close)
 	opts := quoteConfig()

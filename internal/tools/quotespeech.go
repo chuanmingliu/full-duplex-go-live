@@ -15,20 +15,10 @@ import (
 	"github.com/chuanmingliu/golive/internal/motorcatalog"
 )
 
-// QuoteSpeech is what the assistant says around a quotation, edited on the
-// lead service's panel (`quote-speech`) rather than built in — the owner's
-// request of 10-24: a preset line the moment the premium is being worked
-// out (the prehook), a preset line the moment it is ready (the posthook),
-// and a template that reads the figures out, before the model gets a word.
-//
-//	prehook         said when the tool is submitted and a computation is
-//	                under way (not for a `need`)
-//	posthook        the first words of the reply that delivers a result of
-//	                posthook_status
-//	template        Jinja2 over the result (total, lines[].coverage/choice/
-//	                premium, skipped, currency); rendered and said after the
-//	                posthook; empty leaves the figures to the model
-//	posthook_status the result status the posthook and template are for
+// QuoteSpeech configures quotation fact rendering and optional scripted delivery.
+// When both hooks are empty, the call engine gives the CRM result to the model
+// for a contextual reply. A configured posthook opts into speaking the rendered
+// template for matching results. A prehook acknowledges pending pricing.
 type QuoteSpeech struct {
 	Version int `json:"version,omitempty"`
 	// ConfirmRevisions collects follow-up selection changes before pricing them.
@@ -59,11 +49,10 @@ const QuoteSpeechName = "quote-speech"
 // just heard an opener can receive the result directly without this preamble.
 const DefaultQuotePosthook = "保费给您计算好了，"
 
-// DefaultQuoteSpeech is the seed: the owner's two lines of 10-23 and a
-// plain reading of the lines and the total.
+// DefaultQuoteSpeech seeds reference figures for a model-generated reply.
 const DefaultQuoteSpeech = `{
-  "prehook": "这会儿正在给您计算保费，请您稍等。",
-  "posthook": "` + DefaultQuotePosthook + `",
+  "prehook": "",
+  "posthook": "",
   "posthook_status": "quote",
   "template": "{% for l in lines %}{{ l.coverage }}{% if l.choice %}{{ l.choice }}{% endif %}{{ l.premium | round | int }}元{% if not loop.last %}，{% endif %}{% endfor %}，合计{{ total | round | int }}元。{% if skipped %}{{ skipped | join('、') }}暂时算不了。{% endif %}"
 }`

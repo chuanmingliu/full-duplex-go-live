@@ -1254,7 +1254,7 @@ consume:
 				// character by the deadline has it cut from its word — a real
 				// call said "加", and then "上了吗？" — and the caller is better
 				// served by the few tens of milliseconds the next ones take.
-				if floor := p.firstFlushFloor(); len([]rune(seg.Pending())) < floor {
+				if len([]rune(seg.Pending())) < p.firstFlushFloor() || (p.turn.QuoteResult && seg.EndsInNumber()) {
 					firstDeadline = time.After(firstFlushRetry)
 					continue
 				}

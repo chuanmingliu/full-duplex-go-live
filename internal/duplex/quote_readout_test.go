@@ -15,12 +15,44 @@ import (
 	"github.com/chuanmingliu/golive/internal/tools"
 )
 
-func TestReadyQuoteSkipsOnlyRedundantDefaultPosthook(t *testing.T) {
-	e, _, task, p := readyQuoteHandoff(t)
-	qs, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
+// scriptedQuoteSpeech opts into the legacy hooks in tests of fixed playback.
+func scriptedQuoteSpeech(t *testing.T) tools.QuoteSpeech {
+	t.Helper()
+	speech, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
 	if err != nil {
 		t.Fatal(err)
 	}
+	speech.Prehook = "这会儿正在给您计算保费，请您稍等。"
+	speech.Posthook = tools.DefaultQuotePosthook
+	return speech
+}
+
+func TestDefaultQuoteSpeechLeavesWordingToTheModel(t *testing.T) {
+	speech, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _, task, _ := readyQuoteHandoff(t)
+	task.Tool = task.Tool.WithSpeech(speech)
+	if task.Tool.Ack != "" {
+		t.Fatalf("unexpected fixed acknowledgement: %q", task.Tool.Ack)
+	}
+	for _, output := range []string{
+		`{"status":"quote","default":true,"total":100,"lines":[]}`,
+		`{"status":"quote","total":125,"lines":[]}`,
+		`{"status":"quote","compare":true,"total":100,"variants":[{"label":"B","total":125,"diff_abs":25,"more":true}]}`,
+	} {
+		task.Result.Output = []byte(output)
+		opening, readout, _ := e.quoteResultPrefix(taskDelivery{task: task}, task.Request.MemoryVersion, false)
+		if opening != "" || readout != "" || task.Tool.ReadoutFor(task.Result.Output) == "" {
+			t.Fatalf("expected reference figures and generated speech: opening=%q readout=%q output=%s", opening, readout, output)
+		}
+	}
+}
+
+func TestReadyQuoteSkipsOnlyRedundantDefaultPosthook(t *testing.T) {
+	e, _, task, p := readyQuoteHandoff(t)
+	qs := scriptedQuoteSpeech(t)
 	task.Tool = task.Tool.WithSpeech(qs)
 	task.Result.Output = []byte(`{"status":"quote","total":100,"lines":[]}`)
 	// The same caller's opener really completed before this result arrived.
@@ -42,10 +74,7 @@ func TestDefaultPosthookNeedsAnUninterruptedSameOriginOpener(t *testing.T) {
 	for _, guard := range []string{"eligible", "custom", "unheard", "unfinished", "interrupted", "different_origin", "stale", "busy", "no_opener", "no_readout", "failed", "not_quote"} {
 		t.Run(guard, func(t *testing.T) {
 			e, _, task, p := readyQuoteHandoff(t)
-			qs, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
-			if err != nil {
-				t.Fatal(err)
-			}
+			qs := scriptedQuoteSpeech(t)
 			task.Tool = task.Tool.WithSpeech(qs)
 			task.Result.Output = []byte(`{"status":"quote","total":100,"lines":[]}`)
 			p.turn.MarkFirstAudioOut()
@@ -85,6 +114,30 @@ func TestDefaultPosthookNeedsAnUninterruptedSameOriginOpener(t *testing.T) {
 				t.Fatalf("posthook changed across %s guard", guard)
 			}
 		})
+	}
+}
+
+func TestGeneratedQuoteDoesNotSynthesizeAPartialAmount(t *testing.T) {
+	cfg := testConfig()
+	cfg.Duplex.PhraseCache = false
+	cfg.Duplex.StreamFirstChunkChars = 4
+	cfg.Duplex.StreamFirstChunkDeadlineMS = 25
+	tts := &countingTTS{inner: mock.NewTTS()}
+	c := newCollector(cfg.ClientRate)
+	e := New(Options{Cfg: cfg}, Deps{TTS: tts, Emit: c.emit})
+	e.ctx = context.Background()
+	t.Cleanup(e.Close)
+	turn := e.tracker.Begin("", false)
+	turn.QuoteResult = true
+	e.commitTurn(turn)
+	pipe := e.newSpeechPipe(turn, false)
+	pipe.Push("您这份方案一共是103")
+	time.Sleep(3 * time.Duration(cfg.Duplex.StreamFirstChunkDeadlineMS) * time.Millisecond)
+	pipe.Push("16元。")
+	pipe.Close()
+	awaitHandoffSignal(t, pipe.done)
+	if got := tts.synthesized(); len(got) != 1 || !strings.Contains(got[0], "10316元") {
+		t.Fatalf("price split into independently spoken segments: %v", got)
 	}
 }
 

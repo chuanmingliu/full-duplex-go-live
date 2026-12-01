@@ -18,10 +18,7 @@ import (
 func coalescedQuote(t *testing.T) (*Engine, *tools.Task, *pendingResponse, *Turn) {
 	t.Helper()
 	e, _, task, original := readyQuoteHandoff(t)
-	speech, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
-	if err != nil {
-		t.Fatal(err)
-	}
+	speech := scriptedQuoteSpeech(t)
 	task.Tool = task.Tool.WithSpeech(speech)
 	task.Result.Output = []byte(`{"status":"quote","total":100,"lines":[]}`)
 	e.tools.byName = map[string]tools.Tool{task.Tool.Name: task.Tool}
@@ -351,10 +348,7 @@ func TestCoalescedQuoteExecutesAndDeliversOnlyOnce(t *testing.T) {
 	clear(e.tools.latest)
 	clear(e.tools.origins)
 	clear(e.tools.ackPending)
-	speech, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
-	if err != nil {
-		t.Fatal(err)
-	}
+	speech := scriptedQuoteSpeech(t)
 	tool := fixture.Tool.WithSpeech(speech)
 	e.tools.byName = map[string]tools.Tool{tool.Name: tool}
 	executor := &coalescedExecutor{release: make(chan struct{})}

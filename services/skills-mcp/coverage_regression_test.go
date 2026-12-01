@@ -138,6 +138,7 @@ func TestFollowupPriceAndWeChatRouting(t *testing.T) {
 	c.Skills = append(c.Skills, vehicleConcepts(t))
 	cases := []struct{ q, skill string }{
 		{"今年续保大概多少钱？", "motor-quotation"},
+		{"确认，就按三百万的方案报价。", "motor-quotation"},
 		{"只比较三者险两百万和三百万的价格，其他不变。", "motor-quotation"},
 		{"你那个三者险按照四百万算，然后其他的那个。", "motor-quotation"},
 		{"三者就两百万吗？", "vehicle_insurance_concepts"},

@@ -46,11 +46,13 @@ flowchart TD
     P --> C["再和三百万比一下"]
     R --> S["Supersede the 200万 waiter and submit 300万"]
     S --> A["300万 callback accepted"]
-    A --> T["template · read the 300万 quote"]
+    A --> T["Give the 300万 total in the context of the change"]
     S -.-> L["Late 200万 callback can finish its job without a readout"]
     C --> B["Retain the 200万 job and submit a CRM batch for 200万 and 300万"]
     B --> J["Wait for the original job and the batch callback in either order"]
-    J --> V["compare_template · read both prices once"]
+    J --> V["Give both totals and their difference once"]
 ```
+
+The CRM supplies the figures. With empty `quote-speech.prehook` and `posthook`, Xiaocui phrases the result using the caller’s question and the returned amounts. The single-plan `template` and the variant `compare_template` render reference figures for follow-up. A prepared default quote can go straight to the total.
 
 The comparison diagram follows a caller adding one option while the earlier pricing context still matches. If the caller supplies both options in a single request, the CRM prices one batch and the bridge waits for one callback. In the deployed service, that batch callback covers all variants. The archived simulator timeline shows its per-tier callbacks alongside caller speech and Xiaocui’s playback. [Simulator timeline](../../demos/quotation-events/timeline.html) · [Deployment and rollback](../../deploy/services/quotation-events/README.md)

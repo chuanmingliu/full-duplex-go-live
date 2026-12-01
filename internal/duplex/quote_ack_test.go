@@ -31,10 +31,7 @@ func completedQuoteAck(t *testing.T, beforeAck func(*Engine, *tools.Task, *pendi
 func queuedQuoteAck(t *testing.T, beforeAck func(*Engine, *tools.Task, *pendingResponse)) (*Engine, *tools.Task, *Turn) {
 	t.Helper()
 	e, _, task, p := readyQuoteHandoff(t)
-	qs, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
-	if err != nil {
-		t.Fatal(err)
-	}
+	qs := scriptedQuoteSpeech(t)
 	task.Tool = task.Tool.WithSpeech(qs)
 	task.Result.Output = []byte(`{"status":"quote","total":100,"lines":[]}`)
 	p.turn.MarkFirstAudioOut()

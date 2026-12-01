@@ -47,10 +47,7 @@ func TestSoftlyTruncatedOriginCannotAuthorizePosthookOmission(t *testing.T) {
 	for _, path := range []string{"direct", "ack_link", "late_origin_direct", "late_origin_ack_link"} {
 		t.Run(path, func(t *testing.T) {
 			e, _, task, p := readyQuoteHandoff(t)
-			qs, err := tools.ParseQuoteSpeech([]byte(tools.DefaultQuoteSpeech))
-			if err != nil {
-				t.Fatal(err)
-			}
+			qs := scriptedQuoteSpeech(t)
 			task.Tool = task.Tool.WithSpeech(qs)
 			task.Result.Output = []byte(`{"status":"quote","total":100,"lines":[]}`)
 			origin := e.tools.origins[task.ID]
