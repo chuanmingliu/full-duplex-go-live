@@ -487,3 +487,13 @@ time=2026-10-12T09:35:20.020+08:00 level=INFO msg="tools: task result" session=s
 		t.Fatalf("quotation markers %d", marks)
 	}
 }
+
+func TestConversationOpenerAfterCallerStartsBeforeFinal(t *testing.T) {
+	archived := &Call{Transcript: []Said{
+		{Who: "assistant", Kind: "greeting", TS: 7.187}, {Who: "assistant", TS: 16.126}, {Who: "caller", StartS: 14.947, TS: 16.271},
+	}}
+	shown := conversationInOrder(archived)
+	if shown.Transcript[1].Who != "caller" || shown.Transcript[1].TS != 16.271 || archived.Transcript[1].Who != "assistant" {
+		t.Fatal(shown.Transcript)
+	}
+}

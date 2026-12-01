@@ -938,6 +938,33 @@ func (cb *callBuild) finish() *Call {
 	return &c
 }
 
+// spokenStart follows the clock used by the player. Recognition can close
+// the caller's utterance after a speculative opener has already started.
+func spokenStart(l Said) float64 {
+	if l.Who == "caller" && l.StartS > 0 && l.StartS < l.TS {
+		return l.StartS
+	}
+	return l.TS
+}
+
+func sortSpokenLines(lines []Said) {
+	sort.SliceStable(lines, func(i, j int) bool {
+		a, b := spokenStart(lines[i]), spokenStart(lines[j])
+		if a != b {
+			return a < b
+		}
+		return lines[i].Who == "caller" && lines[j].Who != "caller"
+	})
+}
+
+// Older stored transcripts were ordered by utterance end.
+func conversationInOrder(c *Call) *Call {
+	out := *c
+	out.Transcript = append([]Said(nil), c.Transcript...)
+	sortSpokenLines(out.Transcript)
+	return &out
+}
+
 // transcript is the conversation in order: everything the assistant said,
 // answered turn or not, and everything the caller said, answered or not.
 func (cb *callBuild) transcript(turns []Turn) []Said {
