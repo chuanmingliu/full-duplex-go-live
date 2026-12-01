@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/chuanmingliu/golive/internal/quotetrace"
 	"github.com/chuanmingliu/golive/internal/tools"
 )
 
@@ -22,7 +23,7 @@ func (b *bridge) quote(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid quotation envelope", 400)
 		return
 	}
-	s, err := b.subscribe(r.Context(), req.Call+"\x00"+req.Session)
+	s, err := b.subscribe(r.Context(), req.Call, req.Session)
 	if err != nil {
 		http.Error(w, "quotation subscription unavailable", 503)
 		return
@@ -67,6 +68,14 @@ func (b *bridge) quote(w http.ResponseWriter, r *http.Request) {
 		s.lastConfig = nil
 	}
 	b.mu.Unlock()
+	mode := "single"
+	if len(options) > 0 {
+		mode = "comparison"
+	}
+	b.trace(s, j.id, "Pricing requested", mode)
+	if dependency != nil {
+		b.trace(s, j.id, "Waiting for both callbacks", dependency.id)
+	}
 	go b.price(s, j, raw)
 	for _, pending := range []*job{dependency, j} {
 		if pending == nil {
@@ -74,6 +83,7 @@ func (b *bridge) quote(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-superseded:
+			b.trace(s, j.id, "Request superseded", "")
 			http.Error(w, "quotation superseded", http.StatusConflict)
 			return
 		case <-r.Context().Done():
@@ -86,6 +96,7 @@ func (b *bridge) quote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	b.trace(s, j.id, "Tool result released", http.StatusText(j.status))
 	w.WriteHeader(j.status)
 	_, _ = w.Write(j.result)
 }
@@ -111,6 +122,7 @@ func (b *bridge) price(s *scope, j *job, raw []byte) {
 	e := occurrence{ID: j.event, Name: name, Timestamp: time.Now().UTC()}
 	e.Data.Call = s.id
 	e.Data.Request = j.id
+	b.trace(s, j.id, "Event published", name)
 	for attempt := 0; attempt < 3; attempt++ {
 		delivery, stop := context.WithTimeout(context.Background(), 2*time.Second)
 		_, err = b.signed(delivery, s, sub, j.event, e)
@@ -126,6 +138,14 @@ func (b *bridge) price(s *scope, j *job, raw []byte) {
 		j.result = []byte(`{"error":"quotation callback unavailable"}`)
 		j.delivered = true
 		close(j.done)
+		b.trace(s, j.id, "Callback delivery failed", name)
 		log.Printf("callback failed request=%s", j.id)
+	}
+}
+
+func (b *bridge) trace(s *scope, request, stage, detail string) {
+	err := quotetrace.Append(b.traceDir, s.call, s.session, quotetrace.Event{At: time.Now().UTC(), Stage: stage, Scope: s.id, Request: request, Detail: detail})
+	if err != nil {
+		log.Printf("quotation journal write failed: %v", err)
 	}
 }

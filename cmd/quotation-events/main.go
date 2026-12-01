@@ -34,6 +34,7 @@ type job struct {
 	delivered bool
 }
 type scope struct {
+	call, session string
 	superseded    chan struct{}
 	id            string
 	key           []byte
@@ -47,6 +48,7 @@ type scope struct {
 	initErr       error
 }
 type bridge struct {
+	traceDir          string
 	mu                sync.Mutex
 	bySession, byID   map[string]*scope
 	local, crm, token string
@@ -101,7 +103,8 @@ func (b *bridge) routes() http.Handler {
 	m.HandleFunc("POST /callback/{id}", b.callback)
 	return m
 }
-func (b *bridge) subscribe(ctx context.Context, session string) (*scope, error) {
+func (b *bridge) subscribe(ctx context.Context, call, session string) (*scope, error) {
+	key := call + "\x00" + session
 	b.mu.Lock()
 	for k, s := range b.bySession {
 		if time.Now().After(s.expires) {
@@ -109,7 +112,7 @@ func (b *bridge) subscribe(ctx context.Context, session string) (*scope, error) 
 			delete(b.bySession, k)
 		}
 	}
-	if s := b.bySession[session]; s != nil {
+	if s := b.bySession[key]; s != nil {
 		b.mu.Unlock()
 		select {
 		case <-s.init:
@@ -122,15 +125,15 @@ func (b *bridge) subscribe(ctx context.Context, session string) (*scope, error) 
 		b.mu.Unlock()
 		return nil, errors.New("subscription capacity reached")
 	}
-	s := &scope{id: rand.Text(), key: newKey(), subscriptions: map[string]string{}, jobs: map[string]*job{}, expires: time.Now().Add(time.Hour), init: make(chan struct{})}
-	b.bySession[session] = s
+	s := &scope{call: call, session: session, id: rand.Text(), key: newKey(), subscriptions: map[string]string{}, jobs: map[string]*job{}, expires: time.Now().Add(time.Hour), init: make(chan struct{})}
+	b.bySession[key] = s
 	b.byID[s.id] = s
 	b.mu.Unlock()
 	err := b.register(ctx, s)
 	b.mu.Lock()
 	s.initErr = err
 	if err != nil {
-		delete(b.bySession, session)
+		delete(b.bySession, key)
 		delete(b.byID, s.id)
 	}
 	close(s.init)
@@ -141,6 +144,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:18994", "private listener")
 	crm := flag.String("crm", "http://127.0.0.1:8791", "pricing CRM")
 	tokenFile := flag.String("token-file", "", "CRM API token file")
+	traceDir := flag.String("journal-events-dir", "", "private quotation trace directory")
 	flag.Parse()
 	host, _, err := net.SplitHostPort(*addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
@@ -159,6 +163,7 @@ func main() {
 		log.Fatal("missing token")
 	}
 	b := newBridge("http://"+*addr, strings.TrimRight(*crm, "/"), token)
+	b.traceDir = *traceDir
 	log.Print("quotation events listening on ", *addr)
 	srv := &http.Server{Addr: *addr, Handler: b.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Fatal(srv.ListenAndServe())

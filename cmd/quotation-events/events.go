@@ -92,6 +92,7 @@ func (b *bridge) rpc(w http.ResponseWriter, r *http.Request) {
 		}
 		b.mu.Lock()
 		s.subscriptions[p.Name] = id
+		b.trace(s, "", "Subscription verified", p.Name)
 		b.mu.Unlock()
 		result = map[string]any{"id": id, "refreshBefore": s.expires, "cursor": nil, "truncated": false}
 	case "events/unsubscribe":
@@ -167,6 +168,7 @@ func (b *bridge) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !j.delivered {
+		b.trace(s, j.id, "Callback accepted", e.Name)
 		j.delivered = true
 		close(j.done)
 		log.Printf("callback accepted subscription=%s request=%s name=%s", s.id, j.id, e.Name)

@@ -7,3 +7,9 @@ The bridge registers quotation.ready and quotation.failed subscriptions for each
 A replacement releases the previous waiting request as superseded. Its provider job may finish later. A single-option comparison with a matching preceding plan and pricing context keeps that job and submits both options through the CRM comparison API. The caller receives the native comparison after both callbacks. Complete comparison requests use the existing CRM batch operation. The bridge adds no simulated delay. Callback receipts appear in journalctl --user -u golive-quotation-events; identifiers are opaque.
 
 [Replay the archived simulator recordings and callback timeline](../../../demos/quotation-events/timeline.html).
+
+## Call Journal
+
+Open a call and select Quotation. The MCP rows show subscription verification, pricing requests, event publication, accepted callbacks and release of the tool response. Incremental comparisons also record the request they are waiting for. Select a timestamp to hear the surrounding audio. A callback marks delivery to the bridge. The transcript and playback timeline show when Xiaocui actually spoke.
+
+The bridge's journal-events-dir flag points to the quotation-events subdirectory of the Journal data directory. Both services use the same private directory. Each call/session has its own JSONL file keyed by a hash of both identifiers. Rows contain timestamps, stages, opaque identifiers and outcome labels. The Journal reads the file when the call is opened, including for archived calls.

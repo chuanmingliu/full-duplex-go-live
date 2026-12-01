@@ -3,6 +3,7 @@ package journal
 import (
 	"bufio"
 	"fmt"
+	"github.com/chuanmingliu/golive/internal/quotetrace"
 	"io"
 	"math"
 	"sort"
@@ -262,10 +263,11 @@ type Call struct {
 
 // QuoteStep is one step of a quotation, from the log.
 type QuoteStep struct {
-	TS   float64 `json:"t_s"`
-	Kind string  `json:"kind"` // memory, asked, need, quote, error, delivered, other
-	Task string  `json:"task,omitempty"`
-	Tool string  `json:"tool,omitempty"`
+	MCP  *quotetrace.Event `json:"mcp,omitempty"`
+	TS   float64           `json:"t_s"`
+	Kind string            `json:"kind"` // memory, asked, need, quote, error, delivered, other
+	Task string            `json:"task,omitempty"`
+	Tool string            `json:"tool,omitempty"`
 	// memory: the keys recorded, the version after.
 	Keys    string `json:"keys,omitempty"`
 	Version int    `json:"version,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/chuanmingliu/golive/internal/quotetrace"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,13 +41,14 @@ func TestPendingQuotation(t *testing.T) {
 			}))
 			defer crm.Close()
 			b := newBridge("", crm.URL, "token")
+			b.traceDir = t.TempDir()
 			server := httptest.NewServer(b.routes())
 			b.local = server.URL
 			defer server.Close()
 			request := func(arg string) chan string {
 				out := make(chan string, 1)
 				go func() {
-					code, data, err := b.post(context.Background(), b.local+"/api/tools/quote", []byte(`{"tool":"quote_total","session":"test","arguments":`+arg+`}`), map[string]string{"Authorization": "Bearer token"})
+					code, data, err := b.post(context.Background(), b.local+"/api/tools/quote", []byte(`{"tool":"quote_total","call":"phone","session":"test","arguments":`+arg+`}`), map[string]string{"Authorization": "Bearer token"})
 					out <- fmt.Sprintf("%d %s %v", code, data, err)
 				}()
 				return out
@@ -93,6 +95,23 @@ func TestPendingQuotation(t *testing.T) {
 				}
 				b.mu.Unlock()
 				if accepted == 2 {
+					events, err := quotetrace.Read(b.traceDir, "phone", "test")
+					if err != nil {
+						t.Fatal(err)
+					}
+					counts := map[string]int{}
+					for _, e := range events {
+						counts[e.Stage]++
+					}
+					for _, stage := range []string{"Subscription verified", "Pricing requested", "Event published", "Callback accepted"} {
+						if counts[stage] != 2 {
+							t.Errorf("%s count = %d", stage, counts[stage])
+						}
+					}
+					if counts["Tool result released"] != 1 || counts["Request superseded"] != 1 || (counts["Waiting for both callbacks"] == 1) != compare {
+						t.Error(counts)
+					}
+
 					break
 				}
 				if time.Now().After(deadline) {

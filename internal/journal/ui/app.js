@@ -1507,6 +1507,9 @@
     (call.quotation || []).forEach(function (q) {
       var what, cls = 'q-' + q.kind;
       switch (q.kind) {
+        case 'mcp':
+          what = 'MCP · ' + q.mcp.stage + (q.mcp.detail ? ' · ' + q.mcp.detail : '') + (q.mcp.request ? ' · ' + q.mcp.request : '');
+          break;
         case 'memory': what = 'recorded ' + (q.keys || '?') + ' → memory v' + (q.version === undefined ? 0 : q.version); break;
         case 'asked': asks++; what = q.tool + ' asked (' + q.task + ', on memory v' + (q.version === undefined ? 0 : q.version) + ')'; break;
         case 'need': needs++; what = 'lead service: fields missing — ' + (q.missing || '?') + (q.plan ? ' (plan ' + q.plan + ')' : ''); break;
