@@ -1,5 +1,8 @@
 # golive
 
+[![Built with Codex](https://img.shields.io/badge/Built_with-Codex-000000?style=flat)](https://openai.com/codex/)
+[![Built with Cursor](https://img.shields.io/badge/Built_with-Cursor-000000?style=flat)](https://cursor.com/)
+
 https://github.com/user-attachments/assets/37b17d29-3ef8-4bc5-aa58-8df145cac30a
 
 GoLive is a full-duplex voice agent that listens while it speaks and responds when the caller interrupts.
@@ -27,8 +30,6 @@ For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 4. **Memory across calls.** Save a caller’s preference for weekday afternoon callbacks in their CRM record. A later call can use that preference, and an operator can see where it came from and how it changed.
 
 5. **Scheduled outbound calls.** Set up a recurring follow-up for a caller who has given consent, or import schedules for multiple leads from a CSV. Xiaocui receives the instructions for that call’s purpose when it’s time to dial.
-
-[![Built with Codex](https://img.shields.io/badge/Built_with-Codex-000000?style=flat)](https://openai.com/codex/)
 
 `codex/telephony-latency` is the active branch for optimizing the original
 GoLive service through **Active Call**. Shared improvements from the SIP/RTP
