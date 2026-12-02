@@ -16,6 +16,18 @@ The demos use fictitious customer details and contain no real customer’s perso
 
 For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 
+## Recent feature highlights
+
+1. **MCP Events for quotations.** A caller can ask Xiaocui her name while the CRM compares two plans. When the signed callback arrives, she gives both prices and the difference in one turn. [Hear the simulator call](demos/quotation-events/evidence/name-pending/run-2.mp3) · [Trace the callback in Call Journal](deploy/services/quotation-events/README.md#call-journal)
+
+2. **MCP Code Mode.** On the opt-in `/mcp/code` endpoint, a client can discover the quotation tool, inspect its signature, and call it from JavaScript. The workflow returns only the results the client selects. [Run the step-through demo](docs/architecture/13-mcp-code-mode.md#run-the-step-through-demo)
+
+3. **Spoken backchannels.** Xiaocui can say a brief “嗯” while the caller continues speaking. Replay the two voices side by side to hear when she acknowledges the caller and when she starts her reply. [Explore the playback timeline](docs/services/backchannel.md#reading-the-full-duplex-timeline)
+
+4. **Memory across calls.** Save a caller’s preference for weekday afternoon callbacks in their CRM record. A later call can use that preference, and an operator can see where it came from and how it changed. [Record and recall a preference](docs/services/user-memory.md#record-and-recall-a-fact)
+
+5. **Scheduled outbound calls.** Set up a recurring follow-up for a caller who has given consent, or import schedules for multiple leads from a CSV. Xiaocui receives the instructions for that call’s purpose when it’s time to dial. [Configure a scheduled call](docs/services/scheduled-outbound-calls.md#configure-a-lead)
+
 [![Built with Codex](https://img.shields.io/badge/Built_with-Codex-000000?style=flat)](https://openai.com/codex/)
 
 `codex/telephony-latency` is the active branch for optimizing the original
