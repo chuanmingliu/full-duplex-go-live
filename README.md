@@ -25,7 +25,7 @@ For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 
 2. **MCP Code Mode.** On the opt-in `/mcp/code` endpoint, a client can discover the quotation tool, inspect its signature, and call it from JavaScript. The workflow returns only the results the client selects.
 
-3. **Spoken backchannels.** Xiaocui can say a brief “嗯” while the caller continues speaking. The playback timeline shows when she acknowledges the caller and when she starts her reply.
+3. **Spoken backchannels.** Xiaocui can give a brief confirmation while the caller continues speaking. The playback timeline shows when she acknowledges the caller and when she starts her reply.
 
 4. **Memory across calls.** Save a caller’s preference for weekday afternoon callbacks in their CRM record. A later call can use that preference, and an operator can see where it came from and how it changed.
 
