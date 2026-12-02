@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -40,10 +41,11 @@ func init() {
 
 // ASR is a Tencent realtime recognizer.
 type ASR struct {
-	AppID     string
-	SecretID  string
-	SecretKey string
-	Engine    string
+	AppID       string
+	SecretID    string
+	SecretKey   string
+	Engine      string
+	HotwordList string
 	// OpenTimeout bounds the handshake. Tencent is usually well under a
 	// second; a slow open here delays the first partial for the whole turn, so
 	// failing fast and retrying next utterance beats waiting.
@@ -68,7 +70,8 @@ func New() (*ASR, error) {
 		AppID:       appID,
 		SecretID:    secretID,
 		SecretKey:   secretKey,
-		Engine:      config.Env("TENCENT_ASR_ENGINE", "16k_zh"),
+		Engine:      config.Env("TENCENT_ASR_ENGINE", "16k_zh_en_2.0"),
+		HotwordList: strings.TrimSpace(config.Env("TENCENT_ASR_HOTWORD_LIST", "")),
 		OpenTimeout: time.Duration(config.EnvFloat("TENCENT_ASR_OPEN_TIMEOUT_S", 1.5) * float64(time.Second)),
 	}, nil
 }
@@ -101,6 +104,9 @@ func (a *ASR) SignedURL(voiceID string, now time.Time) string {
 		"word_info":        "0",
 	}
 
+	if a.HotwordList != "" {
+		params["hotword_list"] = a.HotwordList
+	}
 	keys := make([]string, 0, len(params))
 	for k := range params {
 		keys = append(keys, k)
@@ -145,6 +151,7 @@ func (a *ASR) Open(ctx context.Context, opts provider.ASROptions) (provider.ASRS
 
 	slog.Debug("tencent asr: connected",
 		"engine", a.Engine,
+		"hotword_list_sha256", fmt.Sprintf("%x", sha256.Sum256([]byte(a.HotwordList))),
 		"voice_id", voiceID,
 		"rate", opts.SampleRate)
 
