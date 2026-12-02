@@ -195,3 +195,18 @@ func TestFirstSegmentRemembersAnEarlyBoundary(t *testing.T) {
 		t.Errorf("cut %q out of text with no boundary in it", got)
 	}
 }
+
+func TestStreamingPriceStaysWholeAtAFirstSegmentDeadline(t *testing.T) {
+	s := New(DefaultConfig())
+	for _, delta := range []string{"整单保费是10", ",", "31", "6", ".", "50"} {
+		if got := s.Push(delta); len(got) != 0 || s.HasEarlyBoundary() || !s.EndsInNumber() {
+			t.Fatalf("incomplete amount became speakable after %q: segments=%v pending=%q", delta, got, s.Pending())
+		}
+	}
+	if got := s.Push("元"); len(got) != 0 || s.EndsInNumber() {
+		t.Fatalf("amount with unit was not eligible for a deadline flush: %v", got)
+	}
+	if got := s.FlushFirst(); got != "整单保费是10,316.50元" {
+		t.Fatal(got)
+	}
+}

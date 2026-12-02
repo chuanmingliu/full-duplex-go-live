@@ -66,9 +66,9 @@ const OpenerMaxRunes = 5
 // of a motor-insurance call, in the order they are tried.
 const DefaultOpeners = `{
   "scenarios": [
-    {"id": "doubt", "name": "顾虑/比较", "keywords": ["别家", "其他公司", "比较", "再看看", "考虑", "不划算", "太贵", "便宜", "没必要", "不想", "犹豫"], "phrases": ["您的顾虑，", "明白，"]},
-    {"id": "price", "name": "问价格", "keywords": ["多少钱", "价格", "保费", "费用", "多少", "贵", "优惠", "折"], "phrases": ["价格嘛，", "保费呢，", "费用上，"]},
-    {"id": "tier", "name": "问保额/档位", "keywords": ["保额", "三者", "三百万", "二百万", "一百万", "五百万", "万的", "档"], "phrases": ["保额嘛，", "这个档，"]},
+    {"id": "doubt", "name": "顾虑/比较", "keywords": ["别家", "其他公司", "再看看", "考虑", "不划算", "太贵", "便宜", "没必要", "不想", "犹豫"], "phrases": ["您的顾虑，", "明白，"]},
+    {"id": "price", "enabled": false, "name": "问价格", "keywords": ["多少钱", "价格", "保费", "费用", "多少", "贵", "优惠", "折"], "phrases": ["价格嘛，", "保费呢，", "费用上，"]},
+    {"id": "tier", "enabled": false, "name": "问保额/档位", "keywords": ["保额", "三者", "三百万", "二百万", "一百万", "五百万", "万的", "档"], "phrases": ["保额嘛，", "这个档，"]},
     {"id": "coverage", "name": "问险种", "keywords": ["车损", "座位", "驾乘", "划痕", "玻璃", "涉水", "交强", "商业险", "险种", "保什么", "赔不赔", "赔吗"], "phrases": ["这一项，", "这个险，"]},
     {"id": "claim", "name": "问理赔/出险", "keywords": ["出险", "出过", "理赔", "赔付", "报案", "事故", "撞"], "phrases": ["理赔嘛，", "出险呢，"]},
     {"id": "process", "name": "问流程/手续", "keywords": ["怎么办", "怎么买", "手续", "流程", "资料", "多久", "什么时候", "生效", "付款", "支付"], "phrases": ["流程上，", "手续嘛，"]},
@@ -174,27 +174,40 @@ func (o Openers) Phrases() []string {
 
 // FetchOpeners reads the config from the lead service.
 func FetchOpeners(base, token string, timeout time.Duration) (Openers, error) {
-	if base == "" {
-		return Openers{}, fmt.Errorf("no base url")
-	}
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/api/configs/"+OpenersName, nil)
+	raw, version, err := fetchPanelConfig(base, token, OpenersName, timeout)
 	if err != nil {
 		return Openers{}, err
+	}
+	o, err := ParseOpeners(raw)
+	if err != nil {
+		return Openers{}, err
+	}
+	o.Version = version
+	return o, nil
+}
+
+func fetchPanelConfig(base, token, name string, timeout time.Duration) (json.RawMessage, int, error) {
+	if base == "" {
+		return nil, 0, fmt.Errorf("no base url")
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/api/configs/"+name, nil)
+	if err != nil {
+		return nil, 0, err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := (&http.Client{Timeout: timeout}).Do(req)
 	if err != nil {
-		return Openers{}, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return Openers{}, err
+		return nil, 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Openers{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var env struct {
 		Config struct {
@@ -203,12 +216,7 @@ func FetchOpeners(base, token string, timeout time.Duration) (Openers, error) {
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil || len(env.Config.Body) == 0 {
-		return Openers{}, fmt.Errorf("the config is not readable")
+		return nil, 0, fmt.Errorf("the config is not readable")
 	}
-	o, err := ParseOpeners(env.Config.Body)
-	if err != nil {
-		return Openers{}, err
-	}
-	o.Version = env.Config.Version
-	return o, nil
+	return env.Config.Body, env.Config.Version, nil
 }

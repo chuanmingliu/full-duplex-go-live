@@ -5,35 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/chuanmingliu/golive/internal/jinja"
+	"github.com/chuanmingliu/golive/internal/motorcatalog"
 )
 
-// QuoteSpeech is what the assistant says around a quotation, edited on the
-// lead service's panel (`quote-speech`) rather than built in — the owner's
-// request of 10-24: a preset line the moment the premium is being worked
-// out (the prehook), a preset line the moment it is ready (the posthook),
-// and a template that reads the figures out, before the model gets a word.
-//
-//	prehook         said when the tool is submitted and a computation is
-//	                under way (not for a `need`)
-//	posthook        the first words of the reply that delivers a result of
-//	                posthook_status
-//	template        Jinja2 over the result (total, lines[].coverage/choice/
-//	                premium, skipped, currency); rendered and said after the
-//	                posthook; empty leaves the figures to the model
-//	posthook_status the result status the posthook and template are for
+// QuoteSpeech configures quotation fact rendering and optional scripted delivery.
+// When both hooks are empty, the call engine gives the CRM result to the model
+// for a contextual reply. A configured posthook opts into speaking the rendered
+// template for matching results. A prehook acknowledges pending pricing.
 type QuoteSpeech struct {
-	Version        int    `json:"version,omitempty"`
-	Prehook        string `json:"prehook"`
-	Posthook       string `json:"posthook"`
-	Template       string `json:"template,omitempty"`
-	PosthookStatus string `json:"posthook_status,omitempty"`
+	Version int `json:"version,omitempty"`
+	// ConfirmRevisions collects follow-up selection changes before pricing them.
+	ConfirmRevisions bool   `json:"confirm_revisions,omitempty"`
+	Prehook          string `json:"prehook"`
+	Posthook         string `json:"posthook"`
+	Template         string `json:"template,omitempty"`
+	PosthookStatus   string `json:"posthook_status,omitempty"`
 	// CompareTemplate reads a result that compares several options
-	// (`variants`: label, total, diff, diff_abs, more, same, error) —
+	// (`variants`: label, change, lines, total, diff, diff_abs, more, same, error) —
 	// organized around what changes and by how much, instead of the
 	// template read three times (the owner, 10:07 on 10-28). Empty: the
 	// built-in DefaultCompareTemplate.
@@ -44,17 +39,20 @@ type QuoteSpeech struct {
 }
 
 // DefaultCompareTemplate reads a comparison: the current plan's total, then
-// each option by what it changes and the difference.
-const DefaultCompareTemplate = `现在这个方案一共{{ total | round | int }}元。{% for v in variants %}{% if v.error %}{{ v.label }}暂时算不了；{% elif v.same %}{{ v.label }}就是现在的方案；{% else %}{{ v.label }}一共{{ v.total | round | int }}元，{% if v.more %}多{% else %}少{% endif %}{{ v.diff_abs | round | int }}元{% if not loop.last %}；{% else %}。{% endif %}{% endif %}{% endfor %}`
+// each option's changed-coverage premiums, total, and difference.
+const DefaultCompareTemplate = `现在这个方案一共{{ total | round | int }}元。{% for v in variants %}{% if v.error %}{{ v.label }}暂时算不了；{% elif v.same %}{{ v.label }}就是现在的方案{% if v.premium_detail %}，{{ v.premium_detail }}一共{{ v.total | round | int }}元{% endif %}；{% else %}{{ v.label }}{% if v.premium_detail %}，{{ v.premium_detail }}{% endif %}一共{{ v.total | round | int }}元，{% if v.more %}多{% else %}少{% endif %}{{ v.diff_abs | round | int }}元{% if not loop.last %}；{% else %}。{% endif %}{% endif %}{% endfor %}`
 
 // QuoteSpeechName is the config's name on the lead service.
 const QuoteSpeechName = "quote-speech"
 
-// DefaultQuoteSpeech is the seed: the owner's two lines of 10-23 and a
-// plain reading of the lines and the total.
+// DefaultQuotePosthook only announces that a result is ready. A caller who
+// just heard an opener can receive the result directly without this preamble.
+const DefaultQuotePosthook = "保费给您计算好了，"
+
+// DefaultQuoteSpeech seeds reference figures for a model-generated reply.
 const DefaultQuoteSpeech = `{
-  "prehook": "这会儿正在给您计算保费，请您稍等。",
-  "posthook": "保费给您计算好了，",
+  "prehook": "",
+  "posthook": "",
   "posthook_status": "quote",
   "template": "{% for l in lines %}{{ l.coverage }}{% if l.choice %}{{ l.choice }}{% endif %}{{ l.premium | round | int }}元{% if not loop.last %}，{% endif %}{% endfor %}，合计{{ total | round | int }}元。{% if skipped %}{{ skipped | join('、') }}暂时算不了。{% endif %}"
 }`
@@ -120,6 +118,9 @@ func (qs QuoteSpeech) Readout(output []byte) string {
 		return ""
 	}
 	if _, isCompare := vars["variants"]; isCompare && vars["compare"] == true && qs.cmp != nil {
+		if strings.TrimSpace(qs.CompareTemplate) == "" {
+			comparisonPremiumDetails(vars)
+		}
 		out, err := qs.cmp.Render(vars)
 		if err != nil {
 			return ""
@@ -177,4 +178,77 @@ func FetchQuoteSpeech(base, token string, timeout time.Duration) (QuoteSpeech, e
 		return qs, err
 	}
 	return ParseQuoteSpeech(raw)
+}
+
+// Add only premiums for the requested changes, never the full repeated policy.
+// Results lacking authoritative lines remain available to the model as missing
+// data; total differences are never used to fabricate a per-coverage amount.
+func comparisonPremiumDetails(vars map[string]any) {
+	aliases := map[string]string{}
+	for _, entry := range motorcatalog.Entries() {
+		for _, alias := range entry.Aliases {
+			aliases[alias] = entry.Name
+		}
+	}
+	canonical := func(name string) string {
+		if full, ok := aliases[name]; ok {
+			return full
+		}
+		return name
+	}
+	variants, _ := vars["variants"].([]any)
+	for _, raw := range variants {
+		v, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if failure, _ := v["error"].(string); failure != "" {
+			continue
+		}
+		change, _ := v["change"].(map[string]any)
+		lines, _ := v["lines"].([]any)
+		skipped := map[string]bool{}
+		if values, ok := v["skipped"].([]any); ok {
+			for _, value := range values {
+				if name, ok := value.(string); ok {
+					skipped[canonical(name)] = true
+				}
+			}
+		}
+		var names []string
+		for name, selection := range change {
+			if QuoteSelected(selection) {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		var parts []string
+		for _, name := range names {
+			var amount float64
+			count := 0
+			validAmount := false
+			for _, rawLine := range lines {
+				line, ok := rawLine.(map[string]any)
+				coverage, _ := line["coverage"].(string)
+				if !ok || canonical(coverage) != canonical(name) {
+					continue
+				}
+				count++
+				premium, valid := line["premium"].(float64)
+				if !valid || math.IsNaN(premium) || math.IsInf(premium, 0) {
+					continue
+				}
+				amount = premium
+				validAmount = true
+			}
+			if count == 1 && validAmount && !skipped[canonical(name)] {
+				parts = append(parts, fmt.Sprintf("%s保费%.0f元", name, math.Round(amount)))
+			} else {
+				parts = append(parts, name+"单项保费未返回")
+			}
+		}
+		if len(parts) > 0 {
+			v["premium_detail"] = strings.Join(parts, "，") + "，"
+		}
+	}
 }
