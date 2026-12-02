@@ -22,6 +22,9 @@ sequenceDiagram
     end
     par Pricing
         Bridge->>CRM: Price the requested plan
+        opt Simulated latency for a revision or comparison
+            CRM->>CRM: Wait 3,000–10,000 ms once per response
+        end
         CRM-->>Bridge: Return CRM result
         Bridge->>Bridge: Store result under its job ID
         Bridge->>Hook: Signed ready or failed event with job ID

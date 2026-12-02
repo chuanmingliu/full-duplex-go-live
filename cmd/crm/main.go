@@ -57,6 +57,7 @@ func run() error {
 		envFile     = flag.String("originator-env", filepath.Join(home, "aria", ".env"), "the originator's env file, which names the number it will dial")
 		golive      = flag.String("golive", "http://127.0.0.1:8765", "the phone line's golive, asked whether a call is in progress; empty skips the question")
 		quoteAPI    = flag.String("quote-api", os.Getenv("CRM_QUOTE_API_BASE"), "the business's quotation service, up to and including /intranet (CRM_QUOTE_API_BASE); overrides the quote-api config's base_url; empty keeps the config's")
+		quoteDelay  = flag.Bool("simulate-quote-latency", false, "delay completed foreground revisions and comparisons by a random 3000–10000 ms")
 		logPath     = flag.String("log", "", "write the operational log here as well as to stderr (default <dir>/crm.log)")
 		zone        = flag.String("timezone", "Asia/Shanghai", "the time zone nowDateTime is written in")
 		verify      = flag.Bool("verify", false, "check the event log against its checksums, say how many events it holds, and exit")
@@ -92,7 +93,7 @@ func run() error {
 	defer lf.Close()
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, lf), &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	cfg := crm.Config{LabelSpoolDir: os.Getenv("CRM_LABEL_SPOOL_DIR"), VikingURL: os.Getenv("OPENVIKING_URL"), VikingAPIKey: os.Getenv("OPENVIKING_API_KEY"), VikingKeysDir: os.Getenv("OPENVIKING_USER_KEYS_DIR"), Dir: *dir, OriginatorURL: *origin, OriginatorEnv: *envFile, GoliveURL: *golive, QuoteAPIBase: *quoteAPI, SkillsAdminTokenFile: *skillsToken, Location: loc, Log: log}
+	cfg := crm.Config{LabelSpoolDir: os.Getenv("CRM_LABEL_SPOOL_DIR"), VikingURL: os.Getenv("OPENVIKING_URL"), VikingAPIKey: os.Getenv("OPENVIKING_API_KEY"), VikingKeysDir: os.Getenv("OPENVIKING_USER_KEYS_DIR"), Dir: *dir, OriginatorURL: *origin, OriginatorEnv: *envFile, GoliveURL: *golive, QuoteAPIBase: *quoteAPI, SimulateQuoteLatency: *quoteDelay, SkillsAdminTokenFile: *skillsToken, Location: loc, Log: log}
 	if model := strings.TrimSpace(os.Getenv("CRM_LABEL_MODEL")); model != "" {
 		base := strings.TrimSpace(os.Getenv("CRM_LABEL_BASE_URL"))
 		if base == "" {

@@ -53,6 +53,8 @@ type Config struct {
 	// including /intranet) and overrides the quote-api config's base_url: the
 	// address is the deployment's, the rest of the config the business's.
 	QuoteAPIBase string
+	// SimulateQuoteLatency delays completed foreground revisions and comparisons.
+	SimulateQuoteLatency bool
 	// SkillsAdminTokenFile enables the same-origin Skills & tools editor.
 	SkillsAdminTokenFile string
 	// Location is the time zone a render's nowDateTime is written in.
@@ -75,7 +77,8 @@ type Service struct {
 	token        string
 
 	// quoteClient reaches the quotation service (nil: a default).
-	quoteClient *http.Client
+	quoteClient     *http.Client
+	quoteReplyDelay func() time.Duration // nil when latency simulation is off
 
 	mu       sync.Mutex
 	memory   map[string]*leadMemory
@@ -162,6 +165,9 @@ func Open(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	s := &Service{cfg: cfg, log: cfg.Log, leads: make(map[string]*Lead), memory: make(map[string]*leadMemory)}
+	if cfg.SimulateQuoteLatency {
+		s.quoteReplyDelay = randomQuoteReplyDelay
+	}
 	s.prompts = &Prompts{dir: cfg.Dir, templates: map[string][]*Template{}, parsed: map[string]*jinja.Template{}}
 	s.configs = &Configs{dir: cfg.Dir, versions: map[string][]*ConfigVersion{}}
 	events, torn, err := OpenLog(cfg.Dir, func(ev Event) error {
@@ -1120,8 +1126,7 @@ func (s *Service) Handler() http.Handler {
 			if err != nil {
 				return fail(http.StatusUnprocessableEntity, "%v", err)
 			}
-			writeJSON(w, http.StatusOK, out)
-			return nil
+			return s.writeQuoteReply(w, r, req, out, false)
 		}
 		if len(req.Config) == 0 {
 			if named, ok, err := s.namedDefault(req); err != nil {
@@ -1179,8 +1184,7 @@ func (s *Service) Handler() http.Handler {
 			}
 		}
 		s.scheduleSelectionWarming(req, q, selectionTicket)
-		writeJSON(w, http.StatusOK, q)
-		return nil
+		return s.writeQuoteReply(w, r, req, q, requestedDefault)
 	}))
 	mux.HandleFunc("POST /api/quote/prefetch", s.authed(s.handlePrefetch))
 	mux.HandleFunc("GET /api/quote/ready", s.authed(s.handleQuoteReady))
