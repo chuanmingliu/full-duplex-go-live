@@ -31,6 +31,8 @@ For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 
 5. **Scheduled outbound calls.** Set up a recurring follow-up for a caller who has given consent, or import schedules for multiple leads from a CSV. Xiaocui receives the instructions for that call’s purpose when it’s time to dial.
 
+6. **Duplex Studio** generates and labels two-channel conversations for training full-duplex voice agents, inspired by [Speechify’s Simba Duet](https://speechify.ai/blog/simba-duet).
+
 `codex/telephony-latency` is the active branch for optimizing the original
 GoLive service through **Active Call**. Shared improvements from the SIP/RTP
 exploration are documented in the [integration notes](docs/telephony/2026-11-01-active-call-integration.md).
