@@ -481,9 +481,22 @@ type OutputAudioDelta struct {
 	PCM []byte `json:"-"`
 }
 
+// InterruptionContext records the speech boundary when a caller takes the floor.
+// The final segment can have played only partly. Its text is a reference for
+// the next response, never evidence that its contents were delivered.
+type InterruptionContext struct {
+	ItemID    string `json:"item_id"`
+	Revision  int    `json:"revision"`
+	Request   string `json:"request,omitempty"`
+	Completed string `json:"completed_segments,omitempty"`
+	Segment   string `json:"segment_at_interruption,omitempty"`
+	Draft     string `json:"generated_continuation,omitempty"`
+}
+
 // Delegation describes a unit of backend work.
 type Delegation struct {
-	ID string `json:"id"`
+	Interruption *InterruptionContext `json:"interruption,omitempty"`
+	ID           string               `json:"id"`
 	// Type is always "delegation".
 	Type   string `json:"type"`
 	Target string `json:"target"` // "client" | "responses"
@@ -527,6 +540,7 @@ type DelegationCreatedEvent struct {
 // words. In responses mode there is nothing to act on, and the event is there
 // to show the head start being taken.
 type SpeculativeDelegationEvent struct {
+	Interruption *InterruptionContext `json:"interruption,omitempty"`
 	Envelope
 	OffsetMS     int64  `json:"offset_ms"`
 	DelegationID string `json:"delegation_id"`

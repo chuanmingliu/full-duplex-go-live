@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/chuanmingliu/golive/internal/provider"
 )
 
 // readoutRepeatFilter removes at most one exact leading copy of a readout that
@@ -11,9 +13,30 @@ import (
 // enough to retain it: those bytes are already in readout. It never searches
 // later text, normalizes numbers, or removes a partial/mismatched prefix.
 type readoutRepeatFilter struct {
-	readout string
-	matched int
-	done    bool
+	readout  string
+	matched  int
+	done     bool
+	resuming bool
+}
+
+// A continuation can start by copying the answer just heard, replacing
+// its final stop with a semicolon. Match only that entire answer and a
+// clause boundary. A shared opening, changed number or correction survives.
+func newResumeRepeatFilter(history []provider.Message) readoutRepeatFilter {
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role == provider.RoleSystem {
+			continue
+		}
+		if m.Role == provider.RoleAssistant && len(m.ToolCalls) == 0 && strings.HasSuffix(m.Content, "。") {
+			body := strings.TrimSuffix(m.Content, "。")
+			if utf8.RuneCountInString(body) >= 8 {
+				return readoutRepeatFilter{readout: body, resuming: true}
+			}
+		}
+		break
+	}
+	return readoutRepeatFilter{done: true}
 }
 
 func newReadoutRepeatFilter(readout string) readoutRepeatFilter {
@@ -48,6 +71,17 @@ func (f *readoutRepeatFilter) Push(text string) string {
 	f.matched += n
 	if f.matched < len(f.readout) {
 		return ""
+	}
+	if f.resuming {
+		if n == len(text) {
+			return "" // Need one more token to establish a clause boundary.
+		}
+		r, size := utf8.DecodeRuneInString(text[n:])
+		if !strings.ContainsRune("。；，;,", r) {
+			f.done = true
+			return f.readout + text[n:]
+		}
+		n += size
 	}
 	f.done = true
 	return text[n:]

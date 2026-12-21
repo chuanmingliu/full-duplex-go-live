@@ -386,3 +386,37 @@ func TestCoalescedQuoteExecutesAndDeliversOnlyOnce(t *testing.T) {
 		t.Fatalf("coalescing duplicated work or delayed the result: executions=%d async=%d delivered=%d opening=%q", executor.calls.Load(), e.tools.async, e.tools.delivered, result.Opening)
 	}
 }
+
+func TestQuoteWaitKeepsOriginalTaskPastRepeatWindow(t *testing.T) {
+	for _, text := range []string{"好的，我等您。", "还要等多久？", "保费算好了吗？"} {
+		t.Run(text, func(t *testing.T) {
+			e, task, _, followup := coalescedQuote(t)
+			followup.Transcript = text
+			old := e.tools.recent[task.Tool.Name]
+			old.at = time.Now().Add(-repeatWindow - time.Second)
+			e.tools.recent[task.Tool.Name] = old
+			call := provider.ToolCall{ID: "status", Name: task.Tool.Name, Arguments: `{"config":{"三者险":"300万"}}`}
+			reply, id, state := e.submitTask(backendJob{turn: followup}, call, task.Tool)
+			if id != "" || state == nil || state.task != task || task.Cancelled() || e.tools.superseded != 0 || !bytes.Contains([]byte(reply), []byte(task.ID)) {
+				t.Fatalf("lost original task: %s", reply)
+			}
+			e.onTaskDone(task)
+			if e.waitingQuoteID(followup) != task.ID {
+				t.Fatal("lost queued result")
+			}
+			task.Cancel()
+			if e.waitingQuoteID(followup) != "" {
+				t.Fatal("cancelled task reused")
+			}
+		})
+	}
+}
+func TestQuoteWaitDoesNotSwallowChanges(t *testing.T) {
+	e, _, _, turn := coalescedQuote(t)
+	for _, text := range []string{"我等您，改成两百万。", "不等了，取消。", "我等一下，保额是什么意思？", "其他不改，就比较这两档，确认报价。", "好的"} {
+		turn.Transcript = text
+		if e.waitingQuoteID(turn) != "" {
+			t.Fatalf("treated %q as status", text)
+		}
+	}
+}

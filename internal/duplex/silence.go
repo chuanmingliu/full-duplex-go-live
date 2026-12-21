@@ -15,6 +15,7 @@ type silenceReactionState struct {
 	attempts     int
 	waitMS       int
 	lastTemplate string
+	reminded     bool // call-wide, independent of the per-pause round counter
 }
 
 func (e *Engine) loadSilenceReaction() tools.SilenceReaction {
@@ -49,6 +50,12 @@ func (e *Engine) maybeSilenceReaction(now time.Time) {
 		return
 	}
 	s := &ts.silence
+	// On a quote call, callers regularly pause to write down numbers.
+	// Give them time and avoid resetting the check-in after every acknowledgement.
+	quote := e.quoteConversation()
+	if quote && s.reminded {
+		return
+	}
 	c := s.config
 	round, available := c.Round(s.attempts)
 	if !c.Enabled || !available || e.ctx.Err() != nil || e.hangingUp() {
@@ -61,6 +68,9 @@ func (e *Engine) maybeSilenceReaction(now time.Time) {
 	}
 	if s.due.IsZero() {
 		s.waitMS = round.MinWaitMS + rand.IntN(round.MaxWaitMS-round.MinWaitMS+1)
+		if quote {
+			s.waitMS = max(s.waitMS, 8000)
+		}
 		s.due = now.Add(time.Duration(s.waitMS) * time.Millisecond)
 		return
 	}
@@ -69,6 +79,7 @@ func (e *Engine) maybeSilenceReaction(now time.Time) {
 	}
 	index := chooseSilenceTemplate(round.Templates, s.lastTemplate)
 	s.lastTemplate = round.Templates[index]
+	s.reminded = true
 	s.attempts++
 	s.due = time.Time{}
 	e.log.Info("silence: re-engagement", "attempt", s.attempts, "wait_ms", s.waitMS,

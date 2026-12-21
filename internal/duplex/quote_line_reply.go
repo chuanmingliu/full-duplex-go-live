@@ -1,0 +1,83 @@
+package duplex
+
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// Only a standalone price question about an actual line on the delivered
+// quote is eligible. A change, exclusion, limit question or comparison must
+// still go through the normal model and confirmation flow.
+var priceSuffix = regexp.MustCompile("^(?:的)?(?:保费|价格|费用)?(?:是多少|多少|多少钱|是多少元|是多少钱|多少元|要多少钱|多少块钱|呢)(?:啊|呀)?$")
+var amountChoice = regexp.MustCompile("^[0-9]+(?:[.][0-9]+)?万(?:元)?$")
+
+func linePriceReply(raw []byte, input string) string {
+	var result struct {
+		rememberedQuoteOption
+		Status   string
+		Currency string
+		Variants []rememberedQuoteOption
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Status != "quote" || result.Currency != "CNY" || result.Error != "" {
+		return ""
+	}
+	text := strings.TrimPrefix(NormalizePhrase(input), "那")
+	for _, item := range result.Lines {
+		name := item.Coverage
+		if name == "" || item.Premium == nil || *item.Premium < 0 || !strings.HasPrefix(text, name) {
+			continue
+		}
+		suffix := strings.TrimPrefix(text, name)
+		if !priceSuffix.MatchString(suffix) {
+			continue
+		}
+		for _, opt := range append(result.Variants, result.rememberedQuoteOption) {
+			if opt.Error != "" || slices.Contains(opt.Skipped, name) {
+				return ""
+			}
+			matches := 0
+			for _, line := range opt.Lines {
+				if line.Coverage != name {
+					continue
+				}
+				matches++
+				if line.Premium == nil || *line.Premium != *item.Premium || line.Choice != item.Choice {
+					return ""
+				}
+			}
+			if matches != 1 {
+				return ""
+			}
+		}
+		price := quoteAmount(*item.Premium) + "元。"
+		if suffix == "呢" && amountChoice.MatchString(item.Choice) {
+			return name + "保额是" + item.Choice + "，保费是" + price
+		}
+		return name + "这项是" + price
+	}
+	return ""
+}
+
+func (e *Engine) directQuoteReply(turn *Turn) string {
+	if turn == nil || turn.Transcript == "" || turn.interruption != nil || !e.quoteConversation() {
+		return ""
+	}
+	if reply := e.quoteStatusReply(turn); reply != "" {
+		return reply
+	}
+	ts := e.tools
+	t := ts.lastResult
+	if t == nil || ts.lastResultCut || t.Tool.Name != "quote_total" || t.Cancelled() || len(ts.tasks) > 0 || len(ts.deliveries) > 0 {
+		return ""
+	}
+	if ts.quoteRevision != nil || !ts.lastResultComplete {
+		return ""
+	}
+	memory, version := e.memorySnapshot()
+	if t.Request.MemoryVersion != version && !quoteResultMatchesMemory(t, memory) {
+		return ""
+	}
+	return linePriceReply(t.Result.Output, turn.Transcript)
+}

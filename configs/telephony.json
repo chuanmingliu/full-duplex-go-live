@@ -25,7 +25,7 @@
   "max_output_tokens": 512,
   "disable_thinking": true,
   "llm_hedge": 8,
-  "llm_hedge_after_ms": 0,
+  "llm_hedge_after_ms": 20,
   "llm_hedge_clause_chars": 4,
   "tts_hedge": 2,
   "tts_hedge_after_ms": 260,

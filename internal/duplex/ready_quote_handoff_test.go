@@ -26,6 +26,7 @@ func readyQuoteHandoff(t *testing.T) (*Engine, *collector, *tools.Task, *pending
 		t.Fatal(err)
 	}
 	task.Tool = tools.Tool{Name: "quote_total", Async: true}.WithSpeech(qs)
+	e.tools.latest = map[string]string{task.Tool.Name: task.ID}
 	task.Result.Output = []byte(`{"status":"quote","total":100,"default":true}`)
 	e.tools.origins = map[string]taskOrigin{task.ID: {turnID: p.turn.ID, speechEndAt: p.turn.Timings().SpeechEndAt}}
 	return e, c, task, p

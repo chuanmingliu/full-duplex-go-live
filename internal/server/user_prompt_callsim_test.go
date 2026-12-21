@@ -13,6 +13,7 @@ import (
 	"github.com/chuanmingliu/golive/internal/config"
 	"github.com/chuanmingliu/golive/internal/duplex"
 	"github.com/chuanmingliu/golive/internal/provider"
+	"github.com/chuanmingliu/golive/internal/tools"
 )
 
 // Keep the assistant answer deterministic so the two calls have identical history.
@@ -38,6 +39,17 @@ func TestCallSimUserPromptTrackingEvent(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"version": 1, "body": map[string]any{"enabled": true, "template": "{% if events.product_page_opened %}" + guidance + "{% endif %}"}}})
 	}))
 	defer crm.Close()
+	// The realtime adapter accepts CRM guidance only for CRM-originated calls.
+	var update map[string]any
+	if err := json.Unmarshal([]byte(activeCallSessionUpdate), &update); err != nil {
+		t.Fatal(err)
+	}
+	session := update["session"].(map[string]any)
+	session["instructions"] = tools.CRMPromptPrefix + session["instructions"].(string)
+	crmUpdate, err := json.Marshal(update)
+	if err != nil {
+		t.Fatal(err)
+	}
 	run := func(id string, event bool) [][]provider.Message {
 		ts, srv, _ := newServerWith(t, func(c *config.Config) {
 			c.Realtime.SampleRate = 16000
@@ -49,7 +61,7 @@ func TestCallSimUserPromptTrackingEvent(t *testing.T) {
 		model := promptSimLLM{make(chan []provider.Message, 8)}
 		srv.Factory = func(o duplex.Options, d duplex.Deps) *duplex.Engine { d.LLM = model; return duplex.New(o, d) }
 		c := dialRealtime(t, ts, "/v1/realtime?call="+id)
-		sendRaw(t, c.conn, activeCallSessionUpdate)
+		sendRaw(t, c.conn, string(crmUpdate))
 		c.first("session.updated", 2*time.Second)
 		var turns [][]provider.Message
 		for i := 0; i < 3; i++ {
@@ -85,6 +97,9 @@ func TestCallSimUserPromptTrackingEvent(t *testing.T) {
 		got := event[i]
 		if len(base) != len(got) || len(base) < 2 || base[0].Role != provider.RoleSystem || base[len(base)-1].Role != provider.RoleUser {
 			t.Fatalf("unexpected roles or length on turn %d", i+1)
+		}
+		if strings.Contains(base[0].Content, tools.CRMPromptPrefix) {
+			t.Fatal("CRM marker reached system instructions")
 		}
 		if i > 0 && len(base) < 4 {
 			t.Fatal("no conversation history in comparison")

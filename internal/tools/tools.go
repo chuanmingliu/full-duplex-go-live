@@ -121,6 +121,9 @@ func (t Tool) Definition() json.RawMessage {
 	if len(params) == 0 {
 		params = json.RawMessage(`{"type":"object","properties":{}}`)
 	}
+	if t.Builtin == "" {
+		params = waitingAnswerSchema(params)
+	}
 	def := map[string]any{"type": "function", "function": map[string]any{
 		"name": t.Name, "description": t.Description, "parameters": params}}
 	b, _ := json.Marshal(def)
@@ -140,9 +143,11 @@ func (t Tool) Timeout() time.Duration {
 
 // Request is what a tool's service is sent.
 type Request struct {
-	Tool    string `json:"tool"`
-	CallID  string `json:"call_id"`
-	Session string `json:"session"`
+	// SimulatorMinimumLatency holds a paired simulator result until its sampled deadline.
+	SimulatorMinimumLatency time.Duration `json:"-"`
+	Tool                    string        `json:"tool"`
+	CallID                  string        `json:"call_id"`
+	Session                 string        `json:"session"`
 	// Call is the telephone call the session is the agent for, when known:
 	// the lead service keys the prefetched default quotation by it.
 	Call      string          `json:"call,omitempty"`
@@ -295,6 +300,16 @@ func (p *Pool) Submit(ctx context.Context, t Tool, req Request, done func(*Task)
 		}
 		task.Result = p.exec.Execute(cctx, t, req)
 		<-p.workers
+		if req.SimulatorMinimumLatency > 0 && task.Result.Err == nil {
+			timer := time.NewTimer(time.Until(task.Submitted.Add(req.SimulatorMinimumLatency)))
+			select {
+			case <-timer.C:
+			case <-cctx.Done():
+				timer.Stop()
+				task.Result.Err = cctx.Err()
+			}
+			task.Result.Took = time.Since(task.Submitted)
+		}
 		close(task.Done)
 		if done != nil && !task.Cancelled() {
 			done(task)

@@ -47,6 +47,7 @@ func (e *Engine) cutForCallerCue(run *asrRun, text string) {
 		run.cueSeen = true
 	}
 	if turn := e.tracker.Current(); e.player.Active() || (turn != nil && e.tracker.IsCurrent(turn) && e.assistantHasFloor()) {
+		e.captureInterruption()
 		e.interrupt()
 		e.log.Info("turn-taking: cut playback for caller cue")
 	}

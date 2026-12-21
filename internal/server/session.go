@@ -1048,22 +1048,28 @@ func (s *Session) onSessionStart(ctx context.Context, p *peer, data []byte, even
 	if backgroundTTS != nil && (s.quoteAudioClaim == nil || !s.quoteAudioClaim(s.CallID())) {
 		backgroundTTS = nil
 	}
+	var promptBusiness map[string]any
+	if s.rt != nil {
+		promptBusiness = s.rt.promptBusiness
+	}
 	engine := s.newEngine(duplex.Options{
-		Cfg:              cfg,
-		SessionID:        s.id,
-		CallID:           s.CallID(),
-		ClientRate:       resolved.Audio.Format.Rate,
-		Instructions:     resolved.Instructions,
-		Voice:            duplex.ResolveVoice(s.cfg, voiceOf(request)),
-		Language:         language,
-		Delegation:       resolved.Delegation.Type,
-		ClientDelegation: clientDelegation,
-		Backchannel:      backchannel,
-		Speculative:      speculative,
-		Greeting:         greeting,
-		OnNewQuery:       onNewQuery,
-		History:          history,
-		Backend:          backend,
+		SkipCRMUserPrompt:  s.rt != nil && !s.rt.crmPrompt,
+		UserPromptBusiness: promptBusiness,
+		Cfg:                cfg,
+		SessionID:          s.id,
+		CallID:             s.CallID(),
+		ClientRate:         resolved.Audio.Format.Rate,
+		Instructions:       resolved.Instructions,
+		Voice:              duplex.ResolveVoice(s.cfg, voiceOf(request)),
+		Language:           language,
+		Delegation:         resolved.Delegation.Type,
+		ClientDelegation:   clientDelegation,
+		Backchannel:        backchannel,
+		Speculative:        speculative,
+		Greeting:           greeting,
+		OnNewQuery:         onNewQuery,
+		History:            history,
+		Backend:            backend,
 	}, duplex.Deps{
 		ASR:           asr,
 		LLM:           llm,

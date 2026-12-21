@@ -36,14 +36,18 @@ func TestReadyResultDoesNotStealNewCallerAnswerAtFinalization(t *testing.T) {
 			if e.tools.ackPending[task.ID] || len(e.continuations) != 0 {
 				t.Fatal("new caller protection regressed old acknowledgment cleanup")
 			}
-			// Protection is bounded by the existing configured delivery wait. An
-			// unresponsive generation must not indefinitely withhold a ready result.
 			next.mu.Lock()
 			next.speechEndAt = time.Now().Add(-2 * time.Second)
 			next.mu.Unlock()
 			e.maybeDeliver()
+			if e.tools.delivered != 0 {
+				t.Fatal("deadline cut a caller answer")
+			}
+			next.MarkCompleted()
+			e.maybeDeliver()
+			e.maybeDeliver()
 			if e.tools.delivered != 1 {
-				t.Fatal("new-caller grace did not expire")
+				t.Fatal("callback did not close once after caller answer")
 			}
 		})
 	}
@@ -90,12 +94,12 @@ func TestNewCallerProtectionDoesNotDelayItsOwnReadyResult(t *testing.T) {
 	}
 }
 
-func TestNewCallerProtectionHonorsConfiguredWait(t *testing.T) {
+func TestNewCallerProtectionOutlastsConfiguredWait(t *testing.T) {
 	for _, tc := range []struct {
 		wait int
 		age  time.Duration
 		held bool
-	}{{5000, 2 * time.Second, true}, {250, time.Second, false}} {
+	}{{5000, 2 * time.Second, true}, {250, time.Second, true}} {
 		e, _, task, _ := newAckHandoffTest(t)
 		delete(e.tools.ackPending, task.ID)
 		e.opts.Cfg.ToolsDeliverWaitMS = tc.wait

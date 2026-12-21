@@ -70,6 +70,7 @@ type TruncationReport = PlaybackReport
 
 // PlayerConfig tunes the output channel.
 type PlayerConfig struct {
+	CallerFloor func() bool
 	// Rate is the client's PCM rate; audio is converted before it is queued.
 	Rate int
 	// ChunkMS is the size of one session.output_audio.delta.
@@ -131,10 +132,12 @@ type Player struct {
 	emittedMS      float64
 	// drainingTurn is a backchanneled opener's turn whose queue was dropped
 	// and whose last paced audio is still in the air; the floor is free.
-	drainingTurn string
-	spoken       []spokenSpan
-	pendingText  string
-	pendingFrom  float64
+	drainingTurn      string
+	spoken            []spokenSpan
+	pendingText       string
+	pendingFrom       float64
+	bufferEndMS       float64
+	pendingVoiceEndMS float64
 	// pendingAnnounced records that the segment in pendingText has been
 	// reported through onSegment, which happens on its first audio.
 	pendingAnnounced  bool
@@ -148,8 +151,9 @@ type Player struct {
 }
 
 type spokenSpan struct {
-	text  string
-	endMS float64
+	text       string
+	endMS      float64
+	voiceEndMS float64
 }
 
 // NewPlayer builds a player. emit is called for each outbound audio chunk, with
@@ -204,6 +208,9 @@ func (p *Player) Run(gen *Generation) {
 			return
 		}
 		seg := p.queue[0]
+		if seg.Kind == SegAudio && p.pendingText != "" && p.matchesSegmentLocked(seg) {
+			p.noteBlockLocked(seg.PCM)
+		}
 		p.queue[0] = Segment{}
 		p.queue = p.queue[1:]
 		p.mu.Unlock()
@@ -461,10 +468,10 @@ func (p *Player) realTurnHoldsFloorLocked() bool {
 // OnTruncate, exactly how much the listener heard.
 func (p *Player) Interrupt() {
 	p.mu.Lock()
-	p.queue = nil
 	p.graceTurn = ""
 	turnID := p.activeTurn
 	if turnID == "" {
+		p.queue = nil
 		p.resetTurnLocked()
 		p.setSpeakingLocked(false)
 		p.mu.Unlock()
@@ -474,6 +481,7 @@ func (p *Player) Interrupt() {
 	totalMS := p.emittedMS
 	owner, ownerGen, ownerRevision := p.owner, p.activeGen, p.activeRevision
 	text := p.spokenPrefixLocked(playedMS)
+	p.queue = nil
 	p.resetTurnLocked()
 	p.setSpeakingLocked(false)
 	p.mu.Unlock()
@@ -597,6 +605,7 @@ func (p *Player) beginSegment(gen *Generation, seg Segment) {
 	previous := p.ensureTurnLocked(seg)
 	p.pendingText = seg.Text
 	p.pendingFrom = p.emittedMS
+	p.pendingVoiceEndMS, p.bufferEndMS = 0, p.emittedMS
 	p.pendingAnnounced = false
 	p.pendingContent = seg.content
 	p.mu.Unlock()
@@ -617,6 +626,7 @@ func (p *Player) abandonSegment(gen *Generation, seg Segment) {
 	}
 	p.pendingText = ""
 	p.pendingFrom = p.emittedMS
+	p.pendingVoiceEndMS, p.bufferEndMS = 0, p.emittedMS
 	p.pendingContent = false
 }
 
@@ -631,10 +641,11 @@ func (p *Player) markSegment(gen *Generation, seg Segment) {
 		text = seg.Text
 	}
 	if text != "" {
-		p.spoken = append(p.spoken, spokenSpan{text: text, endMS: p.emittedMS})
+		p.spoken = append(p.spoken, spokenSpan{text: text, endMS: p.emittedMS, voiceEndMS: p.pendingVoiceEndMS})
 	}
 	p.pendingText = ""
 	p.pendingFrom = p.emittedMS
+	p.pendingVoiceEndMS, p.bufferEndMS = 0, p.emittedMS
 	p.pendingContent = false
 	if !seg.content {
 		p.adoptedFrom, p.adoptedTo = nil, nil
@@ -688,6 +699,10 @@ func (p *Player) playAudio(gen *Generation, seg Segment) {
 	}
 	previous := p.ensureTurnLocked(seg)
 	p.setSpeakingLocked(true)
+	// Direct playback may bypass Run's dequeue accounting.
+	if p.pendingText != "" && p.bufferEndMS <= p.emittedMS {
+		p.noteBlockLocked(seg.PCM)
+	}
 	p.mu.Unlock()
 	p.reportTruncation(previous)
 
@@ -715,6 +730,13 @@ func (p *Player) playAudio(gen *Generation, seg Segment) {
 			}
 		}
 
+		// Preserve pending audio until release or normal interruption accounting.
+		for p.cfg.CallerFloor != nil && p.cfg.CallerFloor() {
+			if !p.allowed(seg, gen) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		p.mu.Lock()
 		if !p.allowedLocked(seg, gen) || !p.matchesSegmentLocked(seg) {
 			// The turn was cut while this chunk waited its turn.
@@ -845,7 +867,7 @@ func (p *Player) spokenPrefixLocked(playedMS float64) string {
 	var out string
 	var prevEnd float64
 	for _, span := range p.spoken {
-		if span.endMS <= playedMS {
+		if span.heardBy(playedMS) {
 			out += span.text
 			prevEnd = span.endMS
 			continue
@@ -854,7 +876,11 @@ func (p *Player) spokenPrefixLocked(playedMS float64) string {
 		return out
 	}
 	if p.pendingText != "" && playedMS > p.pendingFrom {
-		out += partialText(p.pendingText, playedMS-p.pendingFrom, p.emittedMS-p.pendingFrom)
+		span := p.pendingSpanLocked()
+		if span.tailPlayed(playedMS) {
+			return out + span.text
+		}
+		out += partialText(span.text, playedMS-p.pendingFrom, span.endMS-p.pendingFrom)
 	}
 	return out
 }
@@ -899,6 +925,7 @@ func (p *Player) resetTurnLocked() {
 	p.spoken = nil
 	p.pendingText = ""
 	p.pendingFrom = 0
+	p.pendingVoiceEndMS, p.bufferEndMS = 0, 0
 	p.pendingAnnounced = false
 	p.pendingContent = false
 	p.contentStarted = false

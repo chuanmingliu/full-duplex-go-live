@@ -262,3 +262,22 @@ func TestSilenceReminderSimulationOrderedDifferentRounds(t *testing.T) {
 		t.Fatal("no audio")
 	}
 }
+func TestQuoteReminderOncePerCall(t *testing.T) {
+	e := newSilenceRuleEngine(t)
+	enableTestSilence(e)
+	e.tools.byName = map[string]tools.Tool{"quote_total": {Name: "quote_total"}}
+	s := &e.tools.silence
+	s.config.Rounds[0].MinWaitMS = 3000
+	s.config.Rounds[0].MaxWaitMS = 3500
+	now := time.Now()
+	e.maybeSilenceReaction(now)
+	if s.due.Sub(now) < 8*time.Second {
+		t.Fatal("interrupted a short pause")
+	}
+	s.reminded = true
+	e.commitTurn(e.tracker.Begin("在听", false))
+	e.maybeSilenceReaction(now.Add(time.Minute))
+	if !s.due.IsZero() {
+		t.Fatal("a brief answer rearmed the reminder")
+	}
+}

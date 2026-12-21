@@ -70,8 +70,10 @@ type Deps struct {
 
 // Options configure one session's engine.
 type Options struct {
-	Cfg       config.Config
-	SessionID string
+	SkipCRMUserPrompt  bool
+	UserPromptBusiness map[string]any
+	Cfg                config.Config
+	SessionID          string
 	// CallID is the telephone call this session answers, when the gateway
 	// said; it goes on every tool request.
 	CallID       string
@@ -116,10 +118,15 @@ type BackendOptions struct {
 
 // Engine is one session's duplex orchestrator.
 type Engine struct {
-	hasInterrupted                          bool                  // loop-owned; later prompts identify the newest request explicitly
-	wechatTurn                              *Turn                 // current generation giving WeChat guidance
-	wechatAdded                             bool                  // authoritative completion, owned by the loop
-	productPageOpened                       bool                  // backend tracking state for the current call
+	obligations                             obligationQueue
+	pendingInterruption                     *live.InterruptionContext
+	simFloor                                simCallerFloor
+	requestedLiability                      liabilityRequest
+	hasInterrupted                          bool  // loop-owned; later prompts identify the newest request explicitly
+	wechatTurn                              *Turn // current generation giving WeChat guidance
+	wechatAdded                             bool  // authoritative completion, owned by the loop
+	productPageOpened                       bool  // backend tracking state for the current call
+	trackingStage                           string
 	eventResponse                           *pendingEventResponse // loop-owned callback speech
 	skills                                  *skillsmcp.Client
 	workingMemoryRecall                     workingMemoryRecall
@@ -291,6 +298,8 @@ type Engine struct {
 	callIndex    map[string]string
 	// continuations are pending responses whose results are all in, waiting
 	// for a free floor to be resumed.
+	quoteFollowup *live.InterruptionContext
+	waitingAnswer *toolWaitingAnswer
 	continuations []*pendingResponse
 	// typed is text the user typed rather than spoke, queued by
 	// response.item.create until response.create starts it.
@@ -493,10 +502,11 @@ func New(opts Options, deps Deps) *Engine {
 	e.streamingGuard = tools.BuiltinStreamingGuard()
 	e.tracker = NewTracker(&e.gen)
 	e.player = NewPlayer(PlayerConfig{
-		Rate:    opts.ClientRate,
-		ChunkMS: opts.Cfg.Duplex.PlaybackChunkMS,
-		Paced:   opts.Cfg.Duplex.PlaybackPaced,
-		LeadMS:  opts.Cfg.Duplex.PlaybackLeadMS,
+		CallerFloor: e.simFloor.active,
+		Rate:        opts.ClientRate,
+		ChunkMS:     opts.Cfg.Duplex.PlaybackChunkMS,
+		Paced:       opts.Cfg.Duplex.PlaybackPaced,
+		LeadMS:      opts.Cfg.Duplex.PlaybackLeadMS,
 	}, e.emitAudio)
 	e.player.emitOpener = func(item, source string, pcm []byte, at time.Time) {
 		e.outputMu.Lock()
@@ -532,6 +542,7 @@ func New(opts Options, deps Deps) *Engine {
 func (e *Engine) Start(ctx context.Context) {
 	e.startOutputTranscript()
 	e.ctx, e.cancel = context.WithCancel(requestlog.WithScope(ctx, requestlog.Scope{SessionID: e.opts.SessionID}))
+	e.bindSimCallerFloor()
 	var promptConfigs sync.WaitGroup
 	promptConfigs.Add(2)
 	go func() {
@@ -549,17 +560,18 @@ func (e *Engine) Start(ctx context.Context) {
 		e.detectorReady = e.detector.Updates
 		e.log.Info("backchannel: policy enabled", "mode", d.BackchannelDetectorMode)
 	}
+	// The first tick can inspect tool and speaker state before any speech.
+	e.loadListenerConfig()
+	e.loadFillerConfig()
+	e.setupTools()
+	e.loadOpeners()
+	e.startFocus(e.ctx)
 	e.wg.Add(2)
 	go func() { defer e.wg.Done(); e.player.Run(&e.gen) }()
 	go func() { defer e.wg.Done(); e.loop() }()
 	if e.skills != nil && e.deps.LLM != nil {
 		go e.refreshWorkingMemoryRecall()
 	}
-	e.loadListenerConfig()
-	e.loadFillerConfig()
-	e.setupTools()
-	e.loadOpeners()
-	e.startFocus(e.ctx)
 	// The session has just opened and nobody is waiting on anything yet, which
 	// makes this the cheapest moment in the whole call to pay for handshakes.
 	e.prewarm("session open")
@@ -707,6 +719,7 @@ func (e *Engine) sayOnLoop(text string) {
 func (e *Engine) Interrupt() {
 	e.post(func() {
 		if e.assistantHasFloor() && !e.hangingUp() && !e.openingProtected() {
+			e.captureInterruption()
 			e.interrupt()
 		}
 	})
@@ -1014,6 +1027,10 @@ func (e *Engine) handleDecision(d audio.Decision) {
 }
 
 func (e *Engine) onTick() {
+	if e.checkSimFloor() {
+		e.expireFinalWait()
+		return
+	}
 	e.publishState()
 	e.expireHold()
 	e.settleCallerCue()
@@ -1302,6 +1319,14 @@ consume:
 				p.readout = false
 				continue
 			}
+			// A combined continuation already provides one filtered clause
+			// per input. Re-chunking can merge points and lose playback credit.
+			if p.turn.combined != nil {
+				if ok, _ := say(input.text); !ok {
+					return
+				}
+				continue
+			}
 			if firstDeadline == nil && !spoke && deadline > 0 {
 				firstDeadline = time.After(deadline)
 			}
@@ -1395,9 +1420,31 @@ func (p *speechPipe) current() bool {
 	return p.e.tracker.IsCurrent(p.turn) || p.soft.Load()
 }
 
-// speak synthesizes one segment and streams it to the player. It returns false
-// when the turn has been superseded and the pipe should stop.
+// Preserve separate playback receipts for definitions even when the
+// normal sentence segmenter has combined them with a following example.
+// Fixed readouts and grouped continuations manage their own boundaries.
 func (p *speechPipe) speak(text string) bool {
+	if p.e.opts.Cfg.Duplex.InterruptionRecovery && p.turn.combined == nil && !p.readout && !p.turn.QuoteResult {
+		if pair := simpleSpokenComparison(p.turn.originalRequest()); pair != nil {
+			start := 0
+			for _, end := range pair.boundaries(text) {
+				if !p.speakOne(text[start:end]) {
+					return false
+				}
+				if p.soft.Load() || strings.TrimSpace(text[end:]) == "" {
+					return true
+				}
+				start = end
+			}
+			text = text[start:]
+		}
+	}
+	return p.speakOne(text)
+}
+
+// speakOne synthesizes a segment and streams it to the player. It returns
+// false when the turn has been superseded and the pipe should stop.
+func (p *speechPipe) speakOne(text string) bool {
 	text = strings.TrimSpace(text)
 	if opened := p.turn.Opened; opened != "" && !p.openedDone {
 		// The engine said an opener at the pause; the model's own, if it is
@@ -1901,10 +1948,12 @@ func (e *Engine) assistantHasFloor() bool {
 // making noise over the answer, and the engine is keeping the floor for a
 // moment while it finds out whether that noise was "嗯" or a question.
 type floorHold struct {
-	started time.Time
-	until   time.Time
-	hold    time.Duration
-	bargeIn bool
+	stopCueHandled bool
+	interruption   *live.InterruptionContext
+	started        time.Time
+	until          time.Time
+	hold           time.Duration
+	bargeIn        bool
 	// words says the recognizer has already called the sound a turn, and
 	// only the focus labels are being waited for (see judgeBargeInFocus);
 	// kept that the labels said it was not the caller's, and the rest of
@@ -2037,6 +2086,17 @@ func (e *Engine) judgeHold(text string, final bool) (swallow bool) {
 	if e.hold == nil {
 		return false
 	}
+	// A short explicit stop can be misattributed before the speaker labels
+	// settle. Yield playback once, leaving the speaker verdict in place for
+	// transcript acceptance and downstream actions.
+	if e.hold.bargeIn && !e.hold.stopCueHandled && e.policy() == "cut" {
+		switch NormalizePhrase(text) {
+		case "等一下", "等一下啊":
+			e.hold.stopCueHandled = true
+			e.log.Debug("listen: yielding playback on explicit stop cue", "text", text)
+			e.yieldFor(true, false)
+		}
+	}
 	if e.hold.kept {
 		// Not the caller's voice, so far. Each new transcript is a chance
 		// for the labels to say the caller has joined in; otherwise the
@@ -2140,6 +2200,9 @@ func (e *Engine) releaseHold(reason string) {
 	}
 	e.hold = nil
 	e.log.Debug("listen: releasing the floor hold", "reason", reason)
+	if h.interruption != nil && e.pendingInterruption == nil {
+		e.pendingInterruption = h.interruption
+	}
 	e.yieldFloor(h.bargeIn)
 }
 
@@ -2183,6 +2246,10 @@ func (e *Engine) expireHold() {
 // going out, which is only used for reporting; the decision below rests on
 // whether the assistant still holds the floor at all.
 func (e *Engine) yieldFloor(bargeIn bool) {
+	e.yieldFor(bargeIn, true)
+}
+
+func (e *Engine) yieldFor(bargeIn, caller bool) {
 	if !e.opts.Cfg.Duplex.AllowBargeIn || !e.assistantHasFloor() {
 		return
 	}
@@ -2217,7 +2284,11 @@ func (e *Engine) yieldFloor(bargeIn bool) {
 		e.skipOpenerUntil = time.Now().Add(openerSkipAfterBackchannel)
 		return
 	}
-	switch e.policy() {
+	policy := e.policy()
+	if caller && policy != "queue" {
+		e.captureInterruption()
+	}
+	switch policy {
 	case "queue":
 		e.log.Debug("new query while answering: queueing behind the current answer",
 			"barge_in", bargeIn)
@@ -2931,7 +3002,12 @@ func withoutOpener(text, opener string) (string, bool) {
 	if core == "" || !strings.HasPrefix(text, core) {
 		return text, false
 	}
-	rest := strings.TrimLeft(text[len(core):], "，。！？、,.!? ")
+	suffix := text[len(core):]
+	rest := strings.TrimLeft(suffix, "，。！？、,.!? ")
+	// A single syllable may begin a word such as 行李 or 对方.
+	if len([]rune(core)) == 1 && suffix != "" && rest == suffix {
+		return text, false
+	}
 	return rest, true
 }
 

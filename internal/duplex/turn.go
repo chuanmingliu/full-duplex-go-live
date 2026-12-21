@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chuanmingliu/golive/internal/live"
 )
 
 // Generation is a cancel scope for everything downstream of a user turn.
@@ -63,6 +65,14 @@ func (s TurnState) String() string {
 // read through Timings. The identity fields (ID, Revision, Transcript,
 // Generation) are set once at construction and are safe to read directly.
 type Turn struct {
+	combined         *combinedResume
+	resumePoint      *live.InterruptionContext
+	separateRecovery bool
+	questionPrefix   string // engine loop only, for a second cut across split ASR finals
+	ackOnly          bool
+	originRequest    string                    // originating caller for a tool result or scripted acknowledgement
+	interruption     *live.InterruptionContext // bound on the engine loop
+
 	ID       string
 	Revision int
 	State    TurnState
@@ -85,7 +95,9 @@ type Turn struct {
 
 	// Response accumulates the assistant text actually produced. Use
 	// AppendResponse to write it.
-	Response string
+	Response       string
+	finalAnswer    bool   // complete model output, protected by mu
+	streamingDraft string // immutable prefix published under mu while the backend streams
 	// Spoken is the prefix of Response the user actually heard. On a clean
 	// turn it equals Response; after a barge-in it is shorter, and it is what
 	// goes into conversation history. Use SetSpoken to write it.
@@ -104,8 +116,10 @@ type Turn struct {
 	// async tool's ack): a result waiting for a gap does not interrupt it.
 	// Opening is a fixed line said at the start of the turn, before the
 	// model's first token (a result's opening).
-	Scripted bool
-	Opening  string
+	Scripted         bool
+	typedInput       bool
+	waitingAnswerFor *Turn
+	Opening          string
 	// Readout is a deterministic tool-result prefix, separate from its
 	// optional posthook so only the figures establish readout output.
 	Readout string
@@ -390,6 +404,7 @@ func (t *Turn) markCompletion(natural bool) bool {
 func (t *Turn) AppendResponse(text string) {
 	t.mu.Lock()
 	t.Response += text
+	t.streamingDraft = ""
 	t.mu.Unlock()
 }
 

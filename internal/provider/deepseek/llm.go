@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -150,6 +151,10 @@ func newHTTPClient() *http.Client {
 		// design and the engine cancels through the context instead. The
 		// transport timeouts below still bound a hung connection.
 		Transport: &http.Transport{
+			// Reuse streams after losing a speculative race. A replacement
+			// connection can resume TLS without sharing sessions across lanes.
+			ForceAttemptHTTP2:     true,
+			TLSClientConfig:       &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(4)},
 			MaxIdleConnsPerHost:   4,
 			IdleConnTimeout:       300 * time.Second,
 			ResponseHeaderTimeout: 20 * time.Second,

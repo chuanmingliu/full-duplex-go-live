@@ -130,6 +130,7 @@ type toolState struct {
 }
 
 type taskOrigin struct {
+	request      string
 	turnID       string
 	speechEndAt  time.Time
 	inputKnown   bool
@@ -313,7 +314,7 @@ func (e *Engine) memoryBlock() string {
 		for _, t := range ts.tasks {
 			fmt.Fprintf(&b, "%s（%s，基于工作记忆 v%d）计算中，已等待 %d 秒；", t.ID, t.Tool.Name, t.Request.MemoryVersion, int(time.Since(t.Submitted).Seconds()))
 		}
-		b.WriteString("结果出来后会自动告诉你，到时再向用户报告；用户若问起，如实说还在计算。")
+		b.WriteString("等待期间，先回答不依赖结果的未答问题，再接着讲仍相关的未讲完要点。不要猜结果。用户追问结果时，如实说明进度。结果返回后，回答原来的工具请求，不重复刚才说过的话。")
 	}
 	if t := ts.lastResult; t != nil {
 		memory, version := e.memorySnapshot()
@@ -450,6 +451,7 @@ func (e *Engine) isServerTool(name string) bool {
 func (e *Engine) onServerCalls(job backendJob, calls []provider.ToolCall) {
 	ts := e.tools
 	e.ensureUserRecorded(job.turn)
+	calls = e.collectWaitingAnswer(job.turn, calls)
 	p := &pendingResponse{delegationID: job.delegationID, turn: job.turn, calls: calls, outputs: map[string]string{}, createdAt: time.Now(), server: true}
 	folded := foldedIntoComparison(calls)
 	var wait []provider.ToolCall
@@ -473,6 +475,11 @@ func (e *Engine) onServerCalls(job backendJob, calls []provider.ToolCall) {
 		case t.Async:
 			out, taskID, coalesced := e.submitTask(job, c, t)
 			p.outputs[c.ID] = out
+			if taskID != "" && len(calls) == 1 && e.hasWaitingAnswer() {
+				e.recordContinuation(p)
+				e.drainDeferred()
+				return
+			}
 			p.noteCoalescedCall(c.ID, coalesced)
 			if taskID != "" && e.waitBeforeTaskAck(t, c) && p.scriptedTask == "" {
 				p.scriptedTask = taskID
@@ -555,7 +562,8 @@ func (e *Engine) memorySnapshot() (json.RawMessage, int) {
 // continueWith resumes the backend with a response's function outputs, as a
 // client's response.create would.
 func (e *Engine) continueWith(p *pendingResponse) {
-	if !e.tracker.IsCurrent(p.turn) && p.turn.Dead() {
+	current := e.tracker.Current()
+	if !e.tracker.IsCurrent(p.turn) && p.turn.Dead() && (current == nil || current.waitingAnswerFor != p.turn) {
 		return
 	}
 	e.continuations = append(e.continuations, p)
@@ -873,6 +881,20 @@ func (e *Engine) applyMemoryCall(c provider.ToolCall) string {
 
 // submitTask starts an async tool and answers the model at once.
 func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (string, string, *coalescedTask) {
+	if t.Name == "quote_total" && e.simFloor.active() {
+		return `{"status":"wait","note":"等来电人说完本轮需求再报价"}`, "", nil
+	}
+	// A status query may arrive after repeatWindow or with a different
+	// model-generated config. Reuse the live task before touching the plan.
+	if t.Name == "quote_total" {
+		if id := e.reusableQuoteID(job.turn); id != "" {
+			return fmt.Sprintf(`{"status":"running","task_id":%q,"note":"原报价正在处理，保留原任务，结果会自动送达。"}`, id), "", e.noteCoalescedTask(id, job.turn)
+		}
+	}
+	c, tierErr := e.requestedLiability.constrain(c, e.liabilityOptions())
+	if tierErr != nil {
+		return fmt.Sprintf(`{"ok":false,"error":%q}`, tierErr.Error()), "", nil
+	}
 	ts := e.tools
 	var err error
 	c, err = e.expandQuoteComparison(c)
@@ -910,6 +932,10 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		}
 	}
 	req := tools.Request{Tool: c.Name, CallID: c.ID, Session: e.opts.SessionID, Call: e.opts.CallID, Arguments: json.RawMessage(c.Arguments), Memory: snap, MemoryVersion: ver, QuoteBaseDefault: t.Name == "quote_total" && ts.quoteBaseDefault, QuotePlanVersion: e.quotePlanVersion(c.Name)}
+	if t.Name == "quote_total" && e.simFloor.path.Load() != nil && strings.HasSuffix(t.URL, "/api/tools/quote") {
+		req.SimulatorMinimumLatency = simulatorQuoteLatency()
+		e.log.Info("simulator: quotation delay", "call", e.opts.CallID, "delay_ms", req.SimulatorMinimumLatency.Milliseconds())
+	}
 	task := ts.pool.Submit(e.ctx, t, req, func(task *tools.Task) {
 		e.post(func() { e.onTaskDone(task) })
 	})
@@ -998,6 +1024,9 @@ func (e *Engine) onTaskDone(task *tools.Task) {
 // maybeDeliver, on completion, floor release and each tick, announces a
 // finished task at the first gap, or after the wait over whatever is going on.
 func (e *Engine) maybeDeliver() {
+	if e.simFloor.active() || e.simFloor.last != nil {
+		return
+	}
 	ts := e.tools
 	if ts == nil || len(ts.deliveries) == 0 || e.muted || e.hangingUp() || e.ctx.Err() != nil {
 		return
@@ -1005,6 +1034,9 @@ func (e *Engine) maybeDeliver() {
 	// Leave continuations in order until the caller releases the floor.
 	// In particular, repeated tool requests may still be joining their result.
 	if e.userOpen || e.awaitingFinal() || e.hold != nil || e.waitingForCallerCue() {
+		return
+	}
+	if e.hasWaitingAnswer() || e.obligations.pending() {
 		return
 	}
 	delivery := ts.deliveries[0]
@@ -1027,11 +1059,11 @@ func (e *Engine) maybeDeliver() {
 		wait = 1500 * time.Millisecond
 	}
 	busy := e.assistantHasFloor() || e.liveSpeculation() != nil
-	if busy && e.newerCallerAnswerPending(delivery, wait) {
+	if busy && e.newerCallerAnswerPending(delivery) {
 		caller := e.tracker.Current()
 		if ts.deliveries[0].protectedCaller != caller.ID {
 			ts.deliveries[0].protectedCaller = caller.ID
-			e.log.Info("tools: ready result yields to a newer caller answer", "task", task.ID, "turn", caller.ID, "grace_ms", wait.Milliseconds())
+			e.log.Info("tools: ready result yields to a newer caller answer", "task", task.ID, "turn", caller.ID)
 		}
 		return
 	}
@@ -1054,7 +1086,7 @@ func (e *Engine) maybeDeliver() {
 	ts.delivered++
 	if busy {
 		// The gap never came: the result interrupts, as a person would.
-		e.yieldFloor(false)
+		e.yieldFor(false, false)
 	}
 	memory, ver := e.memorySnapshot()
 	current := task.Request.MemoryVersion == ver || quoteInputsUnchanged(task, memory)
@@ -1069,15 +1101,14 @@ func (e *Engine) maybeDeliver() {
 		fmt.Fprintf(&note, "，但失败了：%s。请告诉用户暂时算不出来，并说明会稍后再试或请人工跟进。", task.Result.Err.Error())
 	} else {
 		fmt.Fprintf(&note, "，结果：%s", string(task.Result.Output))
-		if readout != "" {
-			fmt.Fprintf(&note, "\n本次回复开头已排队播报报价：“%s%s”。仅本次回复的后续内容不要重复这些数字、金额或险种名，只用一句话简短询问客户对这个方案的意见。实际播放进度以最新报价讲解进度为准，后续客户追问时可依据工具结果回答。", opening, readout)
-		} else if opening != "" {
-			fmt.Fprintf(&note, "\n系统已替你说出开头“%s”，请直接接着说后面的内容，不要重复这个开头。", opening)
-		}
 		if !current {
 			fmt.Fprintf(&note, "\n注意：该结果基于工作记忆 v%d 计算，而当前工作记忆已是 v%d（方案在计算期间有改动）。请先告知结果对应的是之前的方案，并询问是否按最新方案重新计算。", task.Request.MemoryVersion, ver)
 		} else if readout == "" {
-			note.WriteString("\n请现在自然地把结果告诉用户，简洁，报总价和关键构成即可。")
+			if tools.ResultStatus(task.Result.Output) == "quote" {
+				note.WriteString("\n请现在自然地把结果告诉用户，简洁，报总价和关键构成即可。")
+			} else {
+				note.WriteString("\n请结合原请求简洁说明本次工具的结果，完成该请求。")
+			}
 		}
 	}
 	e.deps.Emit(live.TaskEvent{Envelope: live.Envelope{Type: live.ExtTask}, TaskID: task.ID, Tool: task.Tool.Name, Status: "delivered",
@@ -1087,6 +1118,7 @@ func (e *Engine) maybeDeliver() {
 		e.recordSelection(task.Result.Output)
 	}
 	turn := e.tracker.Begin("", false)
+	turn.originRequest = delivery.origin.request
 	turn.Opening, turn.Readout = opening, readout
 	turn.QuoteResult = task.Result.Err == nil && tools.ResultStatus(task.Result.Output) == "quote"
 	if turn.QuoteResult && task.Tool.Name == "quote_total" && current {
@@ -1231,6 +1263,7 @@ func (e *Engine) splitCalls(calls []provider.ToolCall) (mine, theirs []provider.
 // put in beside them; the application's response.create resumes the backend
 // once everything is in.
 func (e *Engine) onServerCallsAmong(job backendJob, mine, theirs []provider.ToolCall) {
+	mine = e.collectWaitingAnswer(job.turn, mine)
 	e.onToolCalls(job, append(append([]provider.ToolCall(nil), theirs...), mine...))
 	p := e.pending[job.delegationID]
 	if p == nil {

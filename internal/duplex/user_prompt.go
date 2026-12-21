@@ -8,7 +8,7 @@ import (
 )
 
 func (e *Engine) loadUserPrompt() {
-	if e.opts.Cfg.ToolsBaseURL == "" || e.deps.LLM == nil {
+	if e.opts.SkipCRMUserPrompt || e.opts.Cfg.ToolsBaseURL == "" || e.deps.LLM == nil {
 		return
 	}
 	cfg, err := tools.FetchUserPrompt(e.ctx, e.opts.Cfg.ToolsBaseURL, e.toolsToken())
@@ -30,6 +30,12 @@ func (e *Engine) renderUserPrompt(messages []provider.Message, input tools.UserP
 		}
 		if msg.Content != input.CallerText && !strings.HasSuffix(msg.Content, "\n"+input.CallerText) {
 			return
+		}
+		for j := i - 1; j >= 0; j-- {
+			if messages[j].Role == provider.RoleAssistant && strings.TrimSpace(messages[j].Content) != "" {
+				input.PreviousAssistant = messages[j].Content
+				break
+			}
 		}
 		guidance, err := e.userPrompt.Render(input)
 		if err != nil {

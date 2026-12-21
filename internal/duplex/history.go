@@ -52,7 +52,7 @@ func (e *Engine) ensureUserRecorded(turn *Turn) {
 		e.recordedUser = map[string]bool{}
 	}
 	e.recordedUser[turn.ID] = true
-	e.history = appendUserMessage(e.history, turn.Transcript)
+	e.history = appendCallerTurn(e.history, turn)
 	e.noteContext()
 }
 
@@ -137,7 +137,7 @@ func (e *Engine) trimHistory() {
 	maxChars := e.opts.Cfg.HistoryMaxChars
 	total := 0
 	for _, m := range e.history[min(cut, tail):] {
-		total += len([]rune(m.Content))
+		total += messageChars(m)
 	}
 	overSize := maxChars > 0 && total > maxChars
 	if overSize {
@@ -146,7 +146,7 @@ func (e *Engine) trimHistory() {
 			cut = tail
 		}
 		for total > target && cut < tail {
-			total -= len([]rune(e.history[cut].Content))
+			total -= messageChars(e.history[cut])
 			cut++
 		}
 	}
@@ -158,7 +158,7 @@ func (e *Engine) trimHistory() {
 	// never asked — and a result with no call in front of it is refused by
 	// every chat backend outright.
 	for cut < tail && e.history[cut].Role != provider.RoleUser && e.history[cut].Role != provider.RoleSystem {
-		total -= len([]rune(e.history[cut].Content))
+		total -= messageChars(e.history[cut])
 		cut++
 	}
 	if cut == 0 {
@@ -192,7 +192,7 @@ func (e *Engine) noteContext() {
 	if max := e.opts.Cfg.HistoryMaxChars; max > 0 {
 		chars := 0
 		for _, m := range e.history {
-			chars += len([]rune(m.Content))
+			chars += messageChars(m)
 		}
 		ratio = float64(chars) / float64(max)
 	}

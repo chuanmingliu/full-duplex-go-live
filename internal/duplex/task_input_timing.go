@@ -7,7 +7,7 @@ func taskOriginFromTurn(turn *Turn) taskOrigin {
 		return turn.continuationOrigin
 	}
 	timing := turn.Timings()
-	return taskOrigin{turnID: turn.ID, speechEndAt: timing.SpeechEndAt,
+	return taskOrigin{turnID: turn.ID, request: turn.originalRequest(), speechEndAt: timing.SpeechEndAt,
 		inputKnown:  !timing.SpeechEndAt.IsZero() && timing.SpeechEndMS >= 0 && timing.EndSilenceMS >= 0,
 		speechEndMS: timing.SpeechEndMS, endSilenceMS: timing.EndSilenceMS}
 }

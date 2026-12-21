@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/chuanmingliu/golive/internal/tools"
 	"net/http"
 	"os"
 	"sort"
@@ -120,8 +121,10 @@ type realtimeState struct {
 
 	// instructions and voice are what the client's session.update asked for,
 	// as it asked. Written once, before the session starts.
-	instructions string
-	voice        string
+	instructions   string
+	crmPrompt      bool
+	promptBusiness map[string]any
+	voice          string
 }
 
 func newRealtimeState(opts RealtimeOptions) *realtimeState {
@@ -538,11 +541,17 @@ func (s *Session) handleRealtimeEvent(ctx context.Context, p *peer, data []byte)
 			s.realtimeError("malformed_event", err.Error(), eventID)
 			return err
 		}
+		instructions, crmPrompt, business, err := tools.ReadCRMInstructions(ev.Session.Instructions)
+		if err != nil {
+			s.realtimeError("invalid_event", err.Error(), eventID)
+			return err
+		}
+		ev.Session.Instructions = instructions
 		keys, turnDetection := sessionUpdateShape(data)
 		s.log.Info("realtime: session.update", "bytes", len(data), "session_keys", keys,
 			"turn_detection", turnDetection, "instructions_chars", len([]rune(ev.Session.Instructions)),
 			"instructions_sha", shortSHA(ev.Session.Instructions),
-			"tools", len(ev.Session.Tools))
+			"crm_prompt", crmPrompt, "tools", len(ev.Session.Tools))
 		s.mu.Lock()
 		started, current := s.started, s.config
 		s.mu.Unlock()
@@ -556,6 +565,8 @@ func (s *Session) handleRealtimeEvent(ctx context.Context, p *peer, data []byte)
 			})
 			return nil
 		}
+		s.rt.crmPrompt = crmPrompt
+		s.rt.promptBusiness = business
 		return s.startRealtime(ctx, p, &ev, eventID)
 
 	case "input_audio_buffer.append":

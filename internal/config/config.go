@@ -321,6 +321,8 @@ type ToolConfig struct {
 
 // DuplexConfig tunes the simulated full-duplex behaviour.
 type DuplexConfig struct {
+	// InterruptionRecovery supplies playback context to the next caller turn.
+	InterruptionRecovery bool `json:"interruption_recovery"`
 	// Backchannel emits short acknowledgements while the user holds the floor.
 	Backchannel bool `json:"backchannel"`
 	// BackchannelAfterMS is how long a user must keep talking before the first
@@ -874,6 +876,7 @@ func Default() Config {
 			TTSNativeRate:              true,
 			PhraseCache:                true,
 			AllowBargeIn:               true,
+			InterruptionRecovery:       true,
 			OnNewQuery:                 "cut",
 			ResetTTSOnInterrupt:        false,
 			PlaybackChunkMS:            40,

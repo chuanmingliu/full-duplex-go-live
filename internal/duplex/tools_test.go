@@ -42,6 +42,8 @@ func (l *quoteLLM) Stream(ctx context.Context, req provider.LLMRequest) (<-chan 
 	var text string
 	var call *provider.ToolCall
 	switch {
+	case last.Role == provider.RoleSystem && strings.Contains(last.Content, "报价任务已经提交并在运行"):
+		text = "好的，我这边马上帮您算，请稍等，有其他问题可以先问我。"
 	case last.Role == provider.RoleTool:
 		if strings.Contains(last.Content, `"running"`) {
 			text = "好的，我这边马上帮您算，请稍等，有其他问题可以先问我。"

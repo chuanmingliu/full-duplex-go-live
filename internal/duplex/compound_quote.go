@@ -1,0 +1,80 @@
+package duplex
+
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+
+	"github.com/chuanmingliu/golive/internal/provider"
+)
+
+// A final, affirmative request for one named liability tier can be submitted
+// immediately. Leave corrections, comparisons and conditional amounts to
+// the ordinary tool and confirmation policies.
+var priceOneLimit = regexp.MustCompile(`^(?:请|麻烦)?(?:你|您)?(?:帮我|给我)?按(?:第三者责任险|三者险?)([0-9一二两三四五六七八九十百千]+万)(?:算(?:一下)?(?:保费|价格)|报价)(?:吧)?`)
+
+// Only route an independent explanatory question on the fast path.
+var explanatoryQuestion = regexp.MustCompile(`^(?:(?:刚才|顺便|请问|还有|另外|你说的|您说的))*(?:[^不别换改算报]{0,35}(?:是什么意思|是什么|指什么|指谁|有什么区别)|(?:什么是|为什么|怎么理解).+|(?:讲讲|解释一下|说说)[^不别换改算报]{1,35}的区别)$`)
+
+var quoteRevisionClause = regexp.MustCompile(`取消|别算|不算|不要|不用|先别|改成|换成|换到|改为|等一下|等等|[0-9一二两三四五六七八九十百千]万`)
+
+func quoteAndQuestion(text string) (string, bool) {
+	normalized := NormalizePhrase(text)
+	match := priceOneLimit.FindStringSubmatch(normalized)
+	if match == nil {
+		return "", false
+	}
+	rest := normalized[len(match[0]):]
+	if rest != "" && (quoteRevisionClause.MatchString(rest) || !explanatoryQuestion.MatchString(rest)) {
+		return "", false
+	}
+	return canonicalLiabilityAmount(match[1]), rest != ""
+}
+
+func (e *Engine) handleExplicitQuote(text string) bool {
+	if e.clientMode() || e.tools == nil || e.hangingUp() || e.muted {
+		return false
+	}
+	tool, ok := e.tools.byName["quote_total"]
+	if !ok || !tool.Async {
+		return false
+	}
+	tier, question := quoteAndQuestion(text)
+	if tier == "" || !slices.Contains(e.liabilityOptions(), tier) {
+		// ASR can finalize the pricing clause and the question separately.
+		// Bind the saved playback boundary to the next user turn. The ordinary
+		// recovery prompt lets that caller change the subject or stop.
+		if e.pendingInterruption == nil {
+			e.pendingInterruption = e.quoteFollowup
+		}
+		e.quoteFollowup = nil
+		return false
+	}
+	cp := e.pendingInterruption
+	if cp == nil && e.specTurn != nil {
+		cp = e.specTurn.interruption
+	}
+	e.quoteFollowup = nil
+	e.abandonSpeculation("confirmed quotation request")
+	turn := e.beginCallerTurn(text, false)
+	if cp != nil {
+		turn.interruption = cp
+	}
+	turn.MarkTranscriptFinal()
+	turn.MarkSpeechEnd(e.speechEndAt, e.speechEndMS, e.speechEndSilenceMS)
+	e.commitTurn(turn)
+	if cp == nil {
+		cp = turn.interruption
+	}
+	e.ensureUserRecorded(turn)
+	if question {
+		e.waitingAnswer = &toolWaitingAnswer{caller: turn}
+	} else if !turn.separateRecovery {
+		e.quoteFollowup = cp
+	}
+	args := map[string]any{"config": map[string]string{"三者险": tier}}
+	raw, _ := json.Marshal(args)
+	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: string(raw)}
+	e.onServerCalls(backendJob{turn: turn, delegationID: delegationIDOf(turn)}, []provider.ToolCall{call})
+	return true
+}

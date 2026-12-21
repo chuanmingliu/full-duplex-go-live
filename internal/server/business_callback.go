@@ -30,7 +30,7 @@ func (s *Server) handleBusinessCallback(w http.ResponseWriter, r *http.Request) 
 	dec.DisallowUnknownFields()
 	call := r.PathValue("call")
 	if dec.Decode(&event) != nil || dec.Decode(&struct{}{}) != io.EOF ||
-		(event.Name != "addV" && event.Name != duplex.ProductPageOpenedEvent) ||
+		(event.Name != "addV" && event.Name != duplex.ProductPageOpenedEvent && !duplex.IsProductStage(event.Name)) ||
 		strings.TrimSpace(event.EventID) == "" || len(event.EventID) > 128 || call == "" || cleanCallID(call) != call {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_business_event"})
 		return

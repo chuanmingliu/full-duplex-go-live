@@ -99,6 +99,9 @@ func (e *Engine) prepareFiller() {
 		return
 	}
 	words := strings.TrimSpace(pauseWords(e.asrRun))
+	if e.quoteConversation() && len([]rune(NormalizePhrase(words))) <= shortQuoteUtteranceRunes {
+		return
+	}
 	if e.fillerUtterance != e.utterStartMS || time.Since(e.fillerWindow) > 5*time.Second {
 		e.fillerWindow = time.Now()
 		e.fillerUtterance = e.utterStartMS

@@ -1,12 +1,7 @@
 package duplex
 
-import "time"
-
-// A result's old queue deadline must not consume a newer caller's answer
-// immediately after ASR finalization. Give that answer the existing delivery
-// wait from its own endpoint, or until playback completes, whichever comes
-// first. This never delays a result already linked to that exact caller.
-func (e *Engine) newerCallerAnswerPending(delivery taskDelivery, wait time.Duration) bool {
+// A ready callback waits for an independent caller answer to leave the floor.
+func (e *Engine) newerCallerAnswerPending(delivery taskDelivery) bool {
 	turn := e.tracker.Current()
 	if turn == nil || turn.Scripted || turn.Dead() || !e.gen.Valid(turn.Generation) || turn.ID == delivery.origin.turnID {
 		return false
@@ -19,5 +14,5 @@ func (e *Engine) newerCallerAnswerPending(delivery taskDelivery, wait time.Durat
 		}
 	}
 	timing := turn.Timings()
-	return !timing.SpeechEndAt.IsZero() && timing.CompletedAt.IsZero() && time.Since(timing.SpeechEndAt) < wait
+	return turn.Transcript != "" && (turn.typedInput || !timing.SpeechEndAt.IsZero()) && timing.CompletedAt.IsZero()
 }

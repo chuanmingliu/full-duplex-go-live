@@ -77,6 +77,9 @@ func (e *Engine) completePlayback(receipt *playbackCompletion, closing bool) {
 	}
 	e.noteQuotePlayback(turn, r, receipt.truncated)
 	e.recordTurn(turn, r.TurnID, r.SpokenText)
+	if !receipt.truncated {
+		e.finishObligation(turn, r.SpokenText)
+	}
 	if !closing && !receipt.truncated {
 		e.noteAckPlayback(r.TurnID, true)
 	}

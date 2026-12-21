@@ -28,6 +28,17 @@ func (e *Engine) quoteResultPrefix(delivery taskDelivery, version int, busy bool
 	}
 	opening = task.Tool.OpeningFor(task.Result.Output)
 	if opening == "" {
+		// A precomputed quote needs no ready announcement. Its configured
+		// coverage readout still belongs on the first result turn.
+		if task.Tool.Name == "quote_total" && tools.ResultIsDefault(task.Result.Output) &&
+			tools.ResultStatus(task.Result.Output) == "quote" && (e.tools == nil || e.tools.lastResult == nil) {
+			// A bare total is reference material for the model. Only pre-read
+			// a default plan when the result actually contains coverage lines.
+			var plan struct{ Lines []json.RawMessage }
+			if json.Unmarshal(task.Result.Output, &plan) == nil && len(plan.Lines) != 0 {
+				readout = task.Tool.ReadoutFor(task.Result.Output)
+			}
+		}
 		return
 	}
 	readout = task.Tool.ReadoutFor(task.Result.Output)

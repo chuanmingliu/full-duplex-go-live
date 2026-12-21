@@ -1,0 +1,231 @@
+package duplex
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/chuanmingliu/golive/internal/provider"
+)
+
+var liabilityAmount = regexp.MustCompile(`(?:[0-9]+|[一二两三四五六七八九十百千]+)万`)
+
+// A caller may repeat the premium after naming a tier. The 万 inside
+// 一万零五百四十一 is part of the price, not another liability option.
+var premiumPrefix = regexp.MustCompile(`(?:整单|保费|总价|合计|总共|一共)(?:保费)?(?:是|为|要|共|大概|差不多|就是)*$`)
+
+func spokenLimits(text string) [][]int {
+	matches := liabilityAmount.FindAllStringIndex(text, -1)
+	limits := matches[:0]
+	for _, pos := range matches {
+		if premiumPrefix.MatchString(NormalizePhrase(text[:pos[0]])) {
+			continue
+		}
+		limits = append(limits, pos)
+	}
+	return limits
+}
+
+func canonicalLiabilityAmount(amount string) string {
+	n := strings.TrimSuffix(amount, "万")
+	if i, err := strconv.Atoi(n); err == nil {
+		return strconv.Itoa(i) + "万"
+	}
+	digits := map[rune]int{'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	units := map[rune]int{'十': 10, '百': 100, '千': 1000}
+	sum, digit := 0, 0
+	for _, r := range n {
+		if u := units[r]; u != 0 {
+			if digit == 0 {
+				digit = 1
+			}
+			sum += digit * u
+			digit = 0
+		} else {
+			digit = digits[r]
+		}
+	}
+	return strconv.Itoa(sum+digit) + "万"
+}
+
+// Keep the customer's explicit liability request across short follow-ups.
+// Other products and riders have independent limits.
+type liabilityRequest struct {
+	tiers      []string
+	restricted bool
+}
+
+func (r *liabilityRequest) hear(text string, options []string) {
+	if len(options) == 0 {
+		return
+	}
+	if strings.Contains(text, "医保") || strings.Contains(text, "乘客") || strings.Contains(text, "司机") || strings.Contains(text, "车损") || strings.Contains(text, "驾乘") || strings.Contains(text, "交强") || strings.Contains(text, "车价") {
+		r.tiers = nil
+		r.restricted = false
+		return
+	}
+	if strings.Contains(text, "默认方案") && !strings.Contains(text, "按默认") {
+		*r = liabilityRequest{}
+	}
+	named := strings.Contains(text, "三者") || strings.Contains(text, "第三者")
+	amounts := spokenLimits(text)
+	if len(amounts) == 0 || (!named && len(r.tiers) == 0) {
+		return
+	}
+	// A question about an offered ceiling gives no permission to price it.
+	if strings.Contains(text, "最高") || strings.Contains(text, "上限") || strings.Contains(text, "能赔") || strings.Contains(text, "能保") {
+		return
+	}
+	if !named && len(amounts) == 1 && !strings.Contains(text, "加") && !strings.Contains(text, "比") && !strings.Contains(text, "改") && !strings.Contains(text, "算") && !strings.Contains(text, "报") {
+		return
+	}
+	appendTier := strings.Contains(text, "加上") || strings.Contains(text, "也加") || strings.Contains(text, "再和") || strings.Contains(text, "再跟")
+	if !appendTier {
+		r.tiers = nil
+		r.restricted = false
+	}
+	start := 0
+	for _, pos := range amounts {
+		before := text[start:pos[0]]
+		start = pos[1]
+		if strings.Contains(before, "不要") || strings.Contains(before, "不用") || strings.Contains(before, "不选") {
+			continue
+		}
+		amount := canonicalLiabilityAmount(text[pos[0]:pos[1]])
+		if !slices.Contains(r.tiers, amount) {
+			r.tiers = append(r.tiers, amount)
+		}
+		if !slices.Contains(options, amount) {
+			r.restricted = true
+		}
+	}
+}
+
+func (r liabilityRequest) constrain(c provider.ToolCall, options []string) (provider.ToolCall, error) {
+	if c.Name != "quote_total" || (!r.restricted && len(r.tiers) < 2) {
+		return c, nil
+	}
+	var args map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(c.Arguments), &args); err != nil || args == nil {
+		return c, fmt.Errorf("无法确认报价档位")
+	}
+	// Do not erase independent changes in a multi-coverage tool request.
+	var config map[string]any
+	var configs []map[string]any
+	if raw := args["config"]; raw != nil {
+		if err := json.Unmarshal(raw, &config); err != nil {
+			return c, err
+		}
+	}
+	if raw := args["configs"]; raw != nil {
+		if err := json.Unmarshal(raw, &configs); err != nil {
+			return c, err
+		}
+	}
+	for _, v := range append(configs, config) {
+		for k := range v {
+			if k != "三者险" && k != "第三者责任险" {
+				return c, fmt.Errorf("请分别核对其他险种的变更，三者险只比较客户明确要求的可选档位")
+			}
+		}
+	}
+	if action := args["revision_action"]; action != nil && len(config) == 0 && len(configs) == 0 {
+		return c, nil // confirmation/cancellation refers to the validated staged selection
+	}
+	var variants []map[string]string
+	for _, tier := range r.tiers {
+		if slices.Contains(options, tier) {
+			variants = append(variants, map[string]string{"三者险": tier})
+		}
+	}
+	if len(variants) == 0 {
+		return c, fmt.Errorf("客户要求的三者险档位不在本产品目录。可选档位为%s。请说明上限，等客户明确选档后再报价", strings.Join(options, "、"))
+	}
+	delete(args, "compare_coverage")
+	delete(args, "config")
+	delete(args, "configs")
+	if len(variants) == 1 {
+		args["config"], _ = json.Marshal(variants[0])
+	} else {
+		args["configs"], _ = json.Marshal(variants)
+	}
+	out, err := json.Marshal(args)
+	c.Arguments = string(out)
+	return c, err
+}
+
+func (e *Engine) liabilityOptions() []string {
+	if e.tools == nil || e.tools.quoteBrief == nil {
+		return nil
+	}
+	return e.quoteSchema().Options["三者险"]
+}
+
+// Explain unavailable limits before asking for confirmation or reading prices.
+func (e *Engine) explainLiabilityLimit(text string) bool {
+	r := e.requestedLiability
+	if !r.restricted || e.tools == nil || e.hangingUp() {
+		return false
+	}
+	t, ok := e.tools.byName["quote_total"]
+	if !ok {
+		return false
+	}
+	options := e.liabilityOptions()
+	var available, missing []string
+	for _, tier := range r.tiers {
+		if slices.Contains(options, tier) {
+			available = append(available, tier)
+		} else {
+			missing = append(missing, tier)
+		}
+	}
+	mentioned := false
+	for _, pos := range spokenLimits(text) {
+		value := text[pos[0]:pos[1]]
+		if slices.Contains(missing, canonicalLiabilityAmount(value)) {
+			mentioned = true
+		}
+	}
+	if !mentioned || strings.Contains(text, "最高") || strings.Contains(text, "上限") {
+		return false
+	}
+	maxTier, maxValue := "", 0
+	for _, tier := range options {
+		value, err := strconv.Atoi(strings.TrimSuffix(tier, "万"))
+		if err == nil && value > maxValue {
+			maxTier, maxValue = tier, value
+		}
+	}
+	if maxTier == "" {
+		return false
+	}
+	e.abandonSpeculation("the requested liability tier is unavailable")
+	turn := e.tracker.Begin(text, false)
+	turn.MarkTranscriptFinal()
+	e.commitTurn(turn)
+	line := "这款三者险最高是" + maxTier + "，没有" + strings.Join(missing, "、") + "这一档。"
+	if len(available) == 0 {
+		line += "您想按哪一档算？"
+	} else {
+		response, _, _ := e.submitTask(backendJob{turn: turn}, provider.ToolCall{ID: "liability-" + turn.ID, Name: t.Name, Arguments: "{}"}, t)
+		var reply struct{ Status string }
+		_ = json.Unmarshal([]byte(response), &reply)
+		switch reply.Status {
+		case "running":
+			line += "我给您查" + strings.Join(available, "和") + "的价格。"
+		case "awaiting_confirmation":
+			line += "按" + strings.Join(available, "和") + "给您算，可以吗？"
+		default:
+			line += "您要比较的是" + strings.Join(available, "和") + "，对吗？"
+		}
+	}
+	pipe := e.newSpeechPipe(turn, false)
+	pipe.Push(line)
+	pipe.Close()
+	turn.AppendResponse(line)
+	return true
+}

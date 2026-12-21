@@ -87,6 +87,8 @@ func (p *pendingResponse) missing() []string {
 
 // backendJob is one streaming completion and where its results belong.
 type backendJob struct {
+	directReply  string
+	blockPitch   bool
 	request      string // newest caller input, captured on the loop for skill selection
 	turn         *Turn
 	delegationID string
@@ -172,6 +174,7 @@ func (e *Engine) cancelBackend() {
 // from the caller's voice, which is what gives it a speech-end origin to
 // measure latency from.
 func (e *Engine) beginGeneration(turn *Turn, reason string, spoken bool) {
+	e.bindInterruption(turn)
 	if len([]rune(turn.Transcript)) < e.opts.Cfg.Duplex.DelegateMinChars && turn.Transcript != "" {
 		return
 	}
@@ -250,12 +253,13 @@ func (e *Engine) announceClientDelegation(turn *Turn, id, reason, request string
 		Envelope: live.Envelope{Type: live.ServerDelegationCreated},
 		OffsetMS: offset,
 		Delegation: live.Delegation{
-			ID:         id,
-			Type:       "delegation",
-			Target:     live.DelegationClient,
-			Reason:     reason,
-			Transcript: turn.Transcript,
-			Request:    request,
+			ID:           id,
+			Type:         "delegation",
+			Target:       live.DelegationClient,
+			Interruption: turn.interruption,
+			Reason:       reason,
+			Transcript:   turn.Transcript,
+			Request:      request,
 		},
 	}, e.deps.Emit)
 }
@@ -272,6 +276,7 @@ func (e *Engine) hintSpeculation(turn *Turn, id, target string) {
 		OffsetMS:     e.sessionMS(),
 		DelegationID: id,
 		Target:       target,
+		Interruption: turn.interruption,
 		Transcript:   turn.Transcript,
 	})
 }
@@ -283,6 +288,8 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	front := e.clientAuto()
 	e.respSeq++
 	job := backendJob{
+		directReply:  e.directQuoteReply(turn),
+		blockPitch:   !front && e.quoteConversation() && blockChannelPitch(turn.originalRequest()),
 		turn:         turn,
 		request:      e.currentRequest(turn),
 		delegationID: delegationIDOf(turn),
@@ -290,10 +297,25 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 		front:        front,
 		asyncRecall:  e.workingMemoryRecall.registration.Enabled,
 	}
+
 	if !front && e.userPrompt.Enabled && strings.TrimSpace(turn.Transcript) != "" && turn.waitingTask == "" {
 		job.userPrompt = &tools.UserPromptInput{
 			CallerText: strings.TrimSpace(turn.Transcript), WechatAdded: e.wechatAdded,
-			ProductPageOpened: e.productPageOpened,
+			ProductPageOpened: e.productPageOpened, TrackingStage: e.trackingStage,
+		}
+		if raw, _ := e.memorySnapshot(); len(raw) > 0 {
+			var facts map[string]any
+			if json.Unmarshal(raw, &facts) == nil {
+				job.userPrompt.Business = facts
+			}
+		}
+		if job.userPrompt.Business == nil {
+			job.userPrompt.Business = map[string]any{}
+		}
+		for k, v := range e.opts.UserPromptBusiness {
+			if _, exists := job.userPrompt.Business[k]; !exists {
+				job.userPrompt.Business[k] = v
+			}
 		}
 	}
 	if !front {
@@ -303,12 +325,13 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 			Envelope: live.Envelope{Type: live.ServerDelegationCreated},
 			OffsetMS: e.sessionMS(),
 			Delegation: live.Delegation{
-				ID:         job.delegationID,
-				Type:       "delegation",
-				Target:     live.DelegationResponses,
-				ResponseID: job.responseID,
-				Reason:     reason,
-				Transcript: turn.Transcript,
+				ID:           job.delegationID,
+				Type:         "delegation",
+				Target:       live.DelegationResponses,
+				Interruption: turn.interruption,
+				ResponseID:   job.responseID,
+				Reason:       reason,
+				Transcript:   turn.Transcript,
 			},
 		}, e.deps.Emit)
 	}
@@ -381,6 +404,9 @@ func (e *Engine) systemPrompt(front bool) string {
 	// The engine's own rules for its tools, after the owner's prompt so
 	// they stand where a later instruction outweighs an earlier one.
 	parts = append(parts, strings.TrimSpace(e.opts.Cfg.InstructionsAppend))
+	if !front && e.quoteConversation() {
+		parts = append(parts, quoteConversationStyle)
+	}
 	if front {
 		parts = append(parts, delegationPolicy)
 	}
@@ -425,10 +451,26 @@ func (e *Engine) snapshotMessages(turn *Turn, front bool) []provider.Message {
 	}
 	msgs = append(msgs, history...)
 	if turn != nil && turn.Transcript != "" && !e.recordedUser[turn.ID] {
-		msgs = appendUserMessage(msgs, turn.Transcript)
+		msgs = appendCallerTurn(msgs, turn)
 	}
 	if e.hasInterrupted {
 		msgs = scopeInterruptedRequest(msgs, e.currentRequest(turn))
+	}
+	// Keep this on the current request. Repeated openers in conversation
+	// history otherwise teach the model to repeat the same prefix.
+	if !front && e.quoteConversation() && turn != nil && turn.Transcript != "" && len(msgs) > 0 && msgs[len(msgs)-1].Role == provider.RoleUser {
+		note := quoteReplyNote(msgs)
+		if turn.separateRecovery {
+			note = strings.Replace(note, "有未完的解释就接着补完。", "", 1)
+		}
+		if e.waitingQuoteID(turn) != "" {
+			note += "原报价仍在处理。仅简短回应，不重新调用报价，不承诺具体时间。"
+		}
+		// Keep the caller last. A result, tool continuation or callback must
+		// retain its own final message without a reply-style instruction.
+		last := len(msgs) - 1
+		msgs = append(msgs, msgs[last])
+		msgs[last] = provider.Message{Role: provider.RoleSystem, Content: note}
 	}
 	if turn != nil && turn.OpenerPlanned != "" && !front {
 		// After the user's words, so everything before stays in the
@@ -464,7 +506,20 @@ func (e *Engine) snapshotMessages(turn *Turn, front bool) []provider.Message {
 			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: "当前只生成一句给来电人听的自然确认话。报价任务已经提交并在运行，不能再次调用任何工具，也不要输出代码或工具标签。根据刚确认的保障简短回应一次，不重复上一句，不报尚未返回的价格。"})
 		}
 	}
-	return msgs
+	if turn != nil && (turn.Readout != "" || turn.Opening != "") {
+		// Scope playback instructions to this request's copy of the task
+		// result. The durable result remains authoritative on later turns.
+		instruction := "本条回复会先播放开头“" + turn.Opening + "”，请接着说后面的内容。"
+		if turn.Readout != "" {
+			instruction = "仅本次回复，系统已排队播报报价：“" + turn.Opening + turn.Readout + "”。后续这句话里不得出现任何数字、金额或险种名，不要复述；简短询问客户意见。"
+		}
+		if n := len(msgs); n > 0 && msgs[n-1].Role == provider.RoleSystem {
+			msgs[n-1].Content += "\n" + instruction
+		} else {
+			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: instruction})
+		}
+	}
+	return recoveryMessages(msgs, turn)
 }
 
 // --- running it ---
@@ -502,7 +557,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		}, e.deps.Emit)
 	}
 
-	if !job.front && !job.asyncRecall && turn.waitingTask == "" {
+	if job.directReply == "" && !job.front && !job.asyncRecall && turn.waitingTask == "" && turn.waitingAnswerFor == nil && turn.resumePoint == nil {
 		req = e.prepareSkills(ctx, job, req)
 	}
 	if ctx.Err() != nil {
@@ -511,7 +566,41 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	if job.userPrompt != nil {
 		e.renderUserPrompt(req.Messages, *job.userPrompt, turn.ID)
 	}
-	deltas, err := e.deps.LLM.Stream(ctx, req)
+	directReply := job.directReply
+	repeatedReadout := newReadoutRepeatFilter(turn.Readout)
+	if turn.combined != nil {
+		req = turn.combined.request(req)
+	} else if turn.resumePoint != nil {
+		if !job.front && directReply == "" {
+			var followup string
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				m := req.Messages[i]
+				if m.Role == provider.RoleUser {
+					break
+				}
+				if m.Role == provider.RoleAssistant && m.Content != "" {
+					followup = m.Content
+					break
+				}
+			}
+			directReply = interruptedDefinition(turn.resumePoint, followup)
+		}
+		repeatedReadout = newResumeRepeatFilter(req.Messages)
+		req = resumeRequest(req, turn.resumePoint)
+	} else if caller := turn.waitingAnswerFor; caller != nil {
+		req = waitingAnswerRequest(req, caller)
+	}
+
+	var deltas <-chan provider.LLMDelta
+	var err error
+	if !job.front && directReply != "" {
+		reply := make(chan provider.LLMDelta, 1)
+		reply <- provider.LLMDelta{Text: directReply}
+		close(reply)
+		deltas = reply
+	} else {
+		deltas, err = e.deps.LLM.Stream(ctx, req)
+	}
 	if err != nil && ctx.Err() == nil && retryable(err) {
 		metrics.Default().Retry("llm")
 		e.log.Warn("llm stream retrying", "err", err)
@@ -538,7 +627,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	pipe := e.newSpeechPipe(turn, false)
 	settled()
-	var full strings.Builder
+	var full, combined strings.Builder
 	if turn.Opening != "" {
 		// A result's fixed opening goes out before the model's first token,
 		// from the phrase cache: the caller hears "保费给您计算好了，" at once.
@@ -554,20 +643,30 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	// Fixed prefixes are already in Turn.Response; append only the model's
 	// continuation when this backend completes.
 	fixedBytes := full.Len()
-	repeatedReadout := newReadoutRepeatFilter(turn.Readout)
+
 	guard := e.streamingGuard.Stream()
-	pushText := func(text string) {
+	filter := newPhoneReply(job.blockPitch, turn.originalRequest())
+	emitText := func(text string) {
 		if text == "" {
 			return
 		}
 		full.WriteString(text)
+		if e.opts.Cfg.Duplex.InterruptionRecovery {
+			// Builder.String shares the accumulated bytes. Later writes only append.
+			turn.mu.Lock()
+			turn.streamingDraft = full.String()
+			turn.mu.Unlock()
+		}
 		report(map[string]any{
 			"type":        "response.output_text.delta",
 			"response_id": job.responseID,
 			"delta":       text,
 		})
-		pipe.Push(text)
+		if turn.combined == nil {
+			pipe.Push(text)
+		}
 	}
+	pushText := func(text string) { emitText(filter.push(text, false)) }
 	var calls []provider.ToolCall
 	var usage provider.TokenUsage
 	started := time.Now()
@@ -592,8 +691,13 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 			e.cachedTok.Add(int64(d.Usage.CachedInputTokens))
 		}
 		if d.ToolCall != nil {
-			calls = append(calls, *d.ToolCall)
-			continue
+			// A provider may still emit a call after tools were removed.
+			// This reply belongs to an operation that already started.
+			if turn.resumePoint == nil && turn.waitingAnswerFor == nil && turn.waitingTask == "" {
+				calls = append(calls, *d.ToolCall)
+				continue
+			}
+			e.log.Warn("ignoring tool call during a spoken continuation", "turn", turn.ID)
 		}
 		if d.Text == "" {
 			continue
@@ -607,6 +711,10 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 				"model", req.Model,
 				"ms", time.Since(started).Milliseconds())
 		}
+		if turn.combined != nil {
+			combined.WriteString(d.Text)
+			continue
+		}
 		pushText(guard.Push(repeatedReadout.Push(d.Text)))
 	}
 
@@ -617,6 +725,15 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		return
 	}
 
+	if turn.combined != nil {
+		text := turn.combinedText(combined.String())
+		if failed || text == "" {
+			e.log.Warn("turn: invalid combined continuation, retrying separately", "turn", turn.ID)
+			e.post(func() { e.settleCombined(turn, "", false) })
+		} else {
+			pushText(guard.Push(text))
+		}
+	}
 	pushText(guard.Push(repeatedReadout.Flush()))
 	if !failed {
 		pushText(guard.Flush())
@@ -624,8 +741,17 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	if !failed && len(calls) == 0 && e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
 		pushText(e.finishQuoteClarification(ctx, turn, full.String()))
 	}
+	emitText(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""))
 	text := full.String()
+	if turn.combined != nil {
+		pipe.pushCombined(text[fixedBytes:])
+	}
 	turn.AppendResponse(text[fixedBytes:])
+	if !failed && len(calls) == 0 && turn.combined == nil && !turn.Scripted && !turn.QuoteResult {
+		turn.mu.Lock()
+		turn.finalAnswer = true
+		turn.mu.Unlock()
+	}
 	e.log.Debug("think: backend complete",
 		"turn", turn.ID,
 		"chars", len([]rune(text)),
@@ -723,6 +849,9 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 // poisons every later request.
 func (e *Engine) onToolCalls(job backendJob, calls []provider.ToolCall) {
 	// The question has to be on record before the calls it led to.
+	if job.turn.interruption != nil && !job.turn.separateRecovery && e.tracker.IsCurrent(job.turn) && !e.hasWaitingAnswer() {
+		e.waitingAnswer = &toolWaitingAnswer{caller: job.turn}
+	}
 	e.ensureUserRecorded(job.turn)
 
 	if old, ok := e.pending[job.delegationID]; ok {
@@ -859,6 +988,7 @@ func (e *Engine) startTypedTurn() {
 	}
 	turn := e.tracker.Begin(text, false)
 	e.specTurn = nil
+	turn.typedInput = true
 	e.commitTurn(turn)
 	e.beginGeneration(turn, "typed_input", false)
 }
@@ -909,8 +1039,11 @@ func (e *Engine) resumeToolSpeech(p *pendingResponse) {
 	turn := e.tracker.Begin("", false)
 	turn.skillScope = skillScope(p.turn)
 	turn.DelegationID = p.delegationID
+	turn.originRequest = p.turn.originalRequest()
 	turn.continuationOrigin = taskOriginFromTurn(p.turn)
 	if p.generatedAck {
+		// A generated wait reply can include an independent explanation.
+		turn.ackOnly = !explanationCue.MatchString(turn.originRequest)
 		turn.waitingTask = p.scriptedTask
 	}
 	e.specTurn = nil
@@ -937,6 +1070,9 @@ func (e *Engine) sayAck(p *pendingResponse) {
 	}
 	delete(ts.ackPending, p.scriptedTask)
 	delete(ts.ackGraceStarted, p.scriptedTask)
+	if e.obligations.pending() {
+		return
+	}
 	if p.generatedAck && e.continuationSuperseded(p) {
 		e.maybeDeliver()
 		return
@@ -957,7 +1093,7 @@ func (e *Engine) sayAck(p *pendingResponse) {
 	if e.hangingUp() {
 		return
 	}
-	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() {
+	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() || e.hasWaitingAnswer() {
 		// Somebody is speaking — the model's own sentence, as often as not
 		// ("好的，我帮您算一下" on the 22:39 call of 10-24, and the ack was
 		// dropped). The ack waits for the floor, as long as the task runs.
@@ -979,6 +1115,8 @@ func (e *Engine) sayAck(p *pendingResponse) {
 	ackText := quoteAcknowledgment(p.scripted, followsOrigin)
 	turn := e.tracker.Begin("", false)
 	turn.DelegationID = p.delegationID
+	turn.originRequest = p.turn.originalRequest()
+	turn.ackOnly = true
 	turn.Scripted = true
 	if followsOrigin {
 		origin.ackTurnID = turn.ID
@@ -1196,7 +1334,22 @@ func (e *Engine) wake() {
 // and a free floor: a function result to read back, then something an
 // application asked to have said.
 func (e *Engine) drainDeferred() {
+	if e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
+		return
+	}
 	if e.drainOpeningInput() {
+		return
+	}
+	if e.hasWaitingAnswer() {
+		if !e.waitingForCallerCue() && !e.userOpen && !e.awaitingFinal() && e.hold == nil && !e.assistantHasFloor() && e.liveSpeculation() == nil && !e.muted && !e.hangingUp() {
+			e.speakWaitingAnswer()
+		}
+		return
+	}
+	if e.waitingForCallerCue() {
+		return
+	}
+	if e.drainObligations() {
 		return
 	}
 	if len(e.continuations) == 0 && len(e.commentary) == 0 {
@@ -1266,10 +1419,13 @@ func (e *Engine) continuationSuperseded(p *pendingResponse) bool {
 	if p.turn == nil {
 		return false
 	}
+	cur := e.tracker.Current()
+	if cur != nil && cur.waitingAnswerFor == p.turn {
+		return false
+	}
 	if p.turn.Dead() {
 		return true
 	}
-	cur := e.tracker.Current()
 	return cur != nil && cur != p.turn && cur.Transcript != "" && !cur.Scripted && cur.Committed()
 }
 

@@ -112,6 +112,9 @@ func TestWithoutOpener(t *testing.T) {
 		{"好的，没问题。", "好的，", "没问题。", true},
 		{"好的。", "好的，", "", true},
 		{"好的没问题", "好的，", "没问题", true},
+		{"行李丢了。", "行，", "行李丢了。", false},
+		{"对方全责。", "对，", "对方全责。", false},
+		{"行，没问题。", "行，", "没问题。", true},
 		{"明白，没问题。", "好的，", "明白，没问题。", false},
 	} {
 		got, ok := withoutOpener(tc.text, tc.opener)
@@ -844,5 +847,30 @@ func TestOpenersRotateThroughThePoolBeforeRepeating(t *testing.T) {
 		if said[i] == said[i-1] {
 			t.Fatalf("an opener repeated at once: %v", said)
 		}
+	}
+}
+
+func TestQuoteConversationDirectAnswer(t *testing.T) {
+	e, _, _, p := newAckHandoffTest(t)
+	e.tools.byName = map[string]tools.Tool{"quote_total": {Name: "quote_total"}}
+	e.opts.Cfg.Duplex.Opener = true
+	e.opts.Cfg.Duplex.OpenerPhrases = []string{"行，"}
+	p.turn.Transcript = "行李呢？"
+	if e.planOpener(p.turn) != "" || p.turn.OpenerPlanned != "" {
+		t.Fatal("planned a cached opener for a brief follow-up")
+	}
+	if !strings.Contains(e.systemPrompt(false), quoteConversationStyle) {
+		t.Fatal("missing conversational guidance")
+	}
+}
+
+func TestQuotePhonePreference(t *testing.T) {
+	history := []provider.Message{
+		{Role: provider.RoleUser, Content: "微信先不看了。"},
+		{Role: provider.RoleAssistant, Content: "您说。"},
+		{Role: provider.RoleUser, Content: "对方没保险呢？"},
+	}
+	if !strings.Contains(quoteReplyNote(history), "已选择电话") || strings.Contains(quoteReplyNote(history[1:]), "已选择电话") {
+		t.Fatal("phone preference must follow the caller's history")
 	}
 }

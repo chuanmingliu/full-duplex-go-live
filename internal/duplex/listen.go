@@ -172,6 +172,9 @@ func (e *Engine) conclude(run *asrRun, text string) {
 	if e.hold != nil && e.judgeHold(text, true) {
 		return
 	}
+	if !e.userOpen && text != "" {
+		e.focusRecheckQuietClose()
+	}
 	if e.ignoring() && !e.userOpen {
 		// Not the caller's: no turn is made of it.
 		e.log.Debug("focus: the utterance went by; no turn made of it", "chars", len([]rune(text)))
@@ -451,6 +454,12 @@ func (e *Engine) maybeEarlyFinal() {
 	if run == nil || run.sendDone || run.ended {
 		return
 	}
+	// Ask for a recognition update at the first short pause after a
+	// substantive phrase. Keep listening on the continuation stream.
+	// This never shortens the VAD endpoint or authorizes early playback.
+	if e.quoteConversation() && !run.continuation && e.vad.ActiveMS() >= 500 && run.lastText != "" {
+		wait = min(wait, 40)
+	}
 	pauseMS := wait
 	assisted := false
 	if pauseMS > 40 && e.detectorMayAssist(run) {
@@ -458,6 +467,9 @@ func (e *Engine) maybeEarlyFinal() {
 		assisted = true
 	}
 	if e.vad.TrailingSilenceMS() < float64(pauseMS) {
+		return
+	}
+	if e.obligations.holdShortPrefix(run.continuation, run.lastText, e.vad.TrailingSilenceMS()) {
 		return
 	}
 	// Only a recognition that has heard speech is worth a final. The one that
@@ -632,6 +644,9 @@ func (e *Engine) acknowledging(text string) bool {
 // The gates are maybeSpeculate's, less the ones that exist because a partial
 // may not be the whole of what was said: this is.
 func (e *Engine) speculateOnFinal(text string) {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted || e.hold != nil || e.ignoring() || text == "" || e.liveSpeculation() != nil {
 		return
 	}
@@ -678,6 +693,11 @@ func (e *Engine) closeUtteranceASR(d audio.Decision) {
 		e.earlyRun = nil
 		prev.endMS = run.endMS
 		e.asrRun = prev
+		// The pause has closed. If ASR is late, use the normal speculative
+		// close path. The final still has to confirm or revise the guess.
+		if e.quoteConversation() && fillerThoughtComplete(prev.lastText) {
+			e.speculateAtClose()
+		}
 		return
 	}
 	run.sendDone = true
@@ -891,6 +911,9 @@ func (e *Engine) noteWords(run *asrRun, text string) {
 // the recognizer has fallen behind someone who is still talking, and what
 // tells that apart is that they are, audibly, still talking.
 func (e *Engine) maybeSettle() {
+	if e.simFloor.active() {
+		return
+	}
 	d := e.opts.Cfg.Duplex
 	if d.SettledCloseMS <= 0 || !e.userOpen || e.muted || e.hold != nil {
 		return
@@ -976,6 +999,9 @@ func (e *Engine) liveSpeculation() *Turn {
 // end the turn got no head start. Now a resumption abandons the guess at once
 // and re-arms the watch.
 func (e *Engine) maybeSpeculate() {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted {
 		return
 	}
@@ -1005,12 +1031,11 @@ func (e *Engine) maybeSpeculate() {
 	if e.liveSpeculation() != nil {
 		return
 	}
-	// A final for the words so far has been asked for and is a round trip
-	// away. Until it lands, the words in hand are the hypothesis that was
-	// trailing the audio when it was asked for — on the real recognizer,
-	// "你好，今天天气" for "你好，今天天气怎么样？" — and a guess made on them is
-	// made to be thrown away fifty milliseconds later.
+	// Reuse the ASR round trip only for a stable complete question.
 	if e.earlyRun != nil {
+		if cur := e.asrRun; cur != nil && cur.continuation && cur.raw == "" && e.vad.ActiveMS() == cur.activeAtOpen {
+			e.speculatePendingFinal(e.earlyRun, time.Now())
+		}
 		return
 	}
 	run := e.asrRun
@@ -1053,6 +1078,15 @@ func (e *Engine) maybeSpeculate() {
 	if n := len([]rune(run.lastText)); n < d.SpeculativeMinChars && class != endpoint.Complete {
 		e.specWhy = fmt.Sprintf("partial is %d characters; speculative_min_chars is %d",
 			n, d.SpeculativeMinChars)
+		return
+	}
+	// Start preparing an explicit question as soon as the recognizer
+	// supplies its ending. A less certain hypothesis still needs a pause.
+	// The final match gates playback and execution in either case.
+	if e.quoteConversation() && e.hold == nil && !run.changedAt.IsZero() &&
+		(completeQuestion.MatchString(run.lastText) ||
+			(class == endpoint.Complete && e.vad.TrailingSilenceMS() >= 40 && time.Since(run.changedAt) >= 40*time.Millisecond)) {
+		e.startSpeculativeTurn(run.lastText)
 		return
 	}
 	if e.vad.TrailingSilenceMS() <= 0 {
@@ -1098,6 +1132,9 @@ func (e *Engine) maybeSpeculate() {
 // slow. When the final agrees the turn is simply confirmed; when it does not,
 // the turn is revised exactly as a mid-pause guess would have been.
 func (e *Engine) speculateAtClose() {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted || e.hold != nil || e.ignoring() {
 		return
 	}
@@ -1128,7 +1165,7 @@ func (e *Engine) startSpeculativeTurn(text string) {
 		// caller's own reply to it).
 		return
 	}
-	turn := e.tracker.Begin(text, true)
+	turn := e.beginCallerTurn(text, true)
 	e.specTurn = turn
 	e.resumeNoted = false
 	e.log.Debug("think: speculating on a stable partial",
@@ -1178,6 +1215,20 @@ func (e *Engine) abandonSpeculation(reason string) {
 }
 
 func (e *Engine) onFinalTranscript(run *asrRun, text string) {
+	if text != "" && e.simFloor.active() {
+		e.simFloor.last = run
+		e.simFloor.finals = append(e.simFloor.finals, text)
+		return
+	}
+	if e.simFloor.last != nil && text != "" {
+		text = strings.Join(append(e.simFloor.finals, text), "，")
+		e.simFloor.last, e.simFloor.finals = nil, nil
+	}
+	e.requestedLiability.hear(text, e.liabilityOptions())
+	if e.explainLiabilityLimit(text) {
+		return
+	}
+
 	if text == "" {
 		// Nothing was said after all. Drop any speculation so its audio never
 		// reaches the user.
@@ -1208,8 +1259,11 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 	if consumed {
 		return
 	}
+	if e.handleExplicitQuote(text) {
+		return
+	}
 	if spec := e.liveSpeculation(); spec != nil {
-		if sameWords(spec.Transcript, text) {
+		if sameWords(spec.Transcript, text) && (e.pendingInterruption == nil || spec.interruption == e.pendingInterruption) {
 			// The guess held: the audio already flowing is correct, and the
 			// final transcript costs nothing. This is the whole point of
 			// speculating.
@@ -1244,6 +1298,9 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 		}
 		e.player.mu.Lock()
 		revised := e.tracker.Revise(spec.ID, text, true)
+		if revised != nil && e.pendingInterruption == nil {
+			revised.interruption = spec.interruption
+		}
 		e.specTurn = nil
 		e.specAbandoned++
 		metrics.Default().SpeculationAbandoned()
@@ -1267,7 +1324,7 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 	if e.hangingUp() {
 		return
 	}
-	turn := e.tracker.Begin(text, false)
+	turn := e.beginCallerTurn(text, false)
 	turn.MarkTranscriptFinal()
 	e.sayOpener(turn)
 	e.commitTurn(turn)
@@ -1288,6 +1345,14 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 // it carries the caller's words it becomes the turn the conversation is owed an
 // answer to.
 func (e *Engine) commitTurn(turn *Turn) {
+	e.bindInterruption(turn)
+	e.acceptObligations(turn)
+	if turn.interruption != nil && turn.interruption == e.pendingInterruption {
+		e.pendingInterruption = nil
+	}
+	if e.hold != nil && e.hold.interruption == turn.interruption {
+		e.hold.interruption = nil
+	}
 	turn.commit(e.deps.Emit)
 	e.retainQuoteRequest(turn)
 	if turn.Transcript == "" {
@@ -1355,6 +1420,13 @@ func (e *Engine) sayOpener(turn *Turn) {
 	e.sayOpenerAtPause(turn, false)
 }
 
+const shortQuoteUtteranceRunes = 12
+
+// A quote conversation already has explicit acknowledgement and callback turns.
+func (e *Engine) quoteConversation() bool {
+	return e.tools != nil && e.tools.byName["quote_total"].Name != ""
+}
+
 func (e *Engine) sayOpenerAtPause(turn *Turn, early bool) {
 	d := e.opts.Cfg.Duplex
 	if ((!d.Opener || len(d.OpenerPhrases) == 0) && !e.fillerConfig.Enabled) || turn == nil || turn.Scripted || e.hangingUp() {
@@ -1366,6 +1438,16 @@ func (e *Engine) sayOpenerAtPause(turn *Turn, early bool) {
 	if e.fillerConfig.Enabled && (turn.openerCoveredByListener || (e.lastListenerAudioEnd.After(e.userSince) && time.Since(e.lastListenerAudioEnd) < 350*time.Millisecond)) {
 		turn.openerCoveredByListener = true
 		e.discardFiller("recent_ai_backchannel_playback")
+		return
+	}
+	// Use a fresh, contextual acknowledgement only on a longer, settled
+	// utterance. A late filler must not queue ahead of the actual answer.
+	if e.quoteConversation() {
+		if !early && e.fillerConfig.Enabled && len([]rune(NormalizePhrase(turn.Transcript))) > shortQuoteUtteranceRunes && e.player.FreeForOpener() {
+			e.useFiller(turn, false)
+		} else if !early {
+			e.discardFiller("direct_answer")
+		}
 		return
 	}
 	if !e.player.FreeForOpener() {
@@ -1537,6 +1619,9 @@ func (e *Engine) planFragmentOpener(turn *Turn) string {
 // model is told to continue from it. The recent-three window expands a small
 // pool with generic candidates; it is not a strict three-turn exclusion.
 func (e *Engine) planOpener(turn *Turn) string {
+	if e.quoteConversation() {
+		return ""
+	}
 	d := e.opts.Cfg.Duplex
 	if turn == nil {
 		return ""

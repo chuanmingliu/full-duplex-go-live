@@ -158,7 +158,8 @@ func (e *Engine) generateListener(ctx context.Context, c *listenerCandidate, req
 func (e *Engine) streamSidePhrase(ctx context.Context, req provider.LLMRequest, listener bool, observe func(string, string, time.Time), consume func([]byte, time.Time), complete func(), fail func(string)) {
 	modelCtx, stopModel := context.WithCancel(ctx)
 	defer stopModel()
-	deltas, err := e.deps.LLM.Stream(modelCtx, req)
+	// A short side phrase must not compete with the answer on every lane.
+	deltas, err := e.deps.LLM.Stream(provider.WithoutHedging(modelCtx), req)
 	if err != nil {
 		fail("model_error")
 		return
