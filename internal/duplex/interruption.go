@@ -132,18 +132,24 @@ func (p *Player) interruptionBoundary() (*Turn, string, string) {
 	if p.owner == nil || p.drainingTurn != "" {
 		return nil, "", ""
 	}
-	at := p.heardMSLocked()
+	completed, partial := p.playbackBoundaryLocked(p.heardMSLocked())
+	return p.owner, completed, partial
+}
+
+// Only fully played spans prove that the caller heard an entire amount.
+// The estimated in-flight prefix remains useful for conversation history.
+func (p *Player) playbackBoundaryLocked(at float64) (string, string) {
 	var completed strings.Builder
 	for _, span := range p.spoken {
 		if !span.heardBy(at) {
-			return p.owner, completed.String(), span.text
+			return completed.String(), span.text
 		}
 		completed.WriteString(span.text)
 	}
 	if p.pendingText != "" && p.pendingSpanLocked().tailPlayed(at) {
-		return p.owner, completed.String() + p.pendingText, ""
+		return completed.String() + p.pendingText, ""
 	}
-	return p.owner, completed.String(), p.pendingText
+	return completed.String(), p.pendingText
 }
 
 func excerpt(s string, limit int, tail bool) string {

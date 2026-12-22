@@ -19,6 +19,7 @@ type quoteDelivery struct {
 	initialTurn   string
 	status        string
 	sections      []quoteSection
+	total         quoteTotalPlayback
 	interruptions int
 	epoch         int
 }
@@ -64,11 +65,17 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 	delivery := &quoteDelivery{task: task, initialTurn: turn.ID, status: "queued"}
 	if turn.Readout == "" {
 		delivery.status = "pending"
+		// A barge-in during synthesis produces no truncation receipt. Arm
+		// on ownership, then let a natural completion or verified amount retire it.
+		if amount := recoverableQuoteTotal(task); amount != "" {
+			delivery.total = quoteTotalPlayback{amount: amount, owner: turn.ID, pending: true}
+		}
 	}
 	for i, text := range quoteSections(turn.Readout) {
 		delivery.sections = append(delivery.sections, quoteSection{ID: i + 1, Text: text, Selected: true})
 	}
 	e.tools.quoteDelivery = delivery
+	turn.quoteDelivery, turn.quoteDeliveryEpoch = delivery, delivery.epoch
 	e.traceQuoteDelivery(delivery, turn.ID, "created")
 }
 
@@ -135,6 +142,9 @@ func (e *Engine) quoteRecoveryPrompt(turn *Turn) string {
 	facts := ""
 	if e.tools.lastResult != d.task {
 		facts = "\n本次报价的权威工具结果：" + lastResultLine(d.task)
+	}
+	if d.total.pending && d.status == "interrupted" {
+		facts += "\n总保费还没播完。先回答客户眼前的问题，系统会在答完后接着报总价，除非客户直接问金额，否则不用你重复报。客户要求暂停、取消或修改时仍须调用相应工具。"
 	}
 	return "【报价讲解进度】" + string(state) + facts + `
 进度依据服务端播放估计。报价事实以工作记忆中的工具结果为准。先回答客户当前问题。
@@ -283,6 +293,10 @@ func (e *Engine) applyQuoteDeliveryCall(call provider.ToolCall, turn *Turn) stri
 func (e *Engine) noteQuotePlayback(turn *Turn, report PlaybackReport, truncated bool) {
 	d := e.currentQuoteDelivery()
 	if d == nil || turn.quoteDelivery != d || turn.quoteDeliveryEpoch != d.epoch || d.status == "superseded" {
+		return
+	}
+	if d.total.amount != "" {
+		e.noteTotalPlayback(d, turn, report, truncated)
 		return
 	}
 	heard := quotePlaybackText(report.SpokenText)

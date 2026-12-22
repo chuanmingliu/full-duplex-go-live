@@ -1353,6 +1353,7 @@ func (e *Engine) drainDeferred() {
 		return
 	}
 	if len(e.continuations) == 0 && len(e.commentary) == 0 {
+		e.maybeResumeQuoteTotal()
 		return
 	}
 	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() {

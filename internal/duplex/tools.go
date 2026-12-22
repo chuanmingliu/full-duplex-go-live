@@ -939,9 +939,17 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 	task := ts.pool.Submit(e.ctx, t, req, func(task *tools.Task) {
 		e.post(func() { e.onTaskDone(task) })
 	})
-	if t.Name == "quote_total" && e.confirmsQuoteRevisions() {
-		ts.quoteTaskID = task.ID
-		ts.quoteTaskRevision = ts.quoteRevisionSerial
+	if t.Name == "quote_total" {
+		// A replacement price must displace the old callback as soon as the
+		// request starts, including when revision confirmation is disabled.
+		if d := ts.quoteDelivery; d != nil && d.total.amount != "" && d.status != "superseded" {
+			d.status = "superseded"
+			e.traceQuoteDelivery(d, "", "new_quote")
+		}
+		if e.confirmsQuoteRevisions() {
+			ts.quoteTaskID = task.ID
+			ts.quoteTaskRevision = ts.quoteRevisionSerial
+		}
 	}
 	ts.tasks[task.ID] = task
 	ts.latest[t.Name] = task.ID

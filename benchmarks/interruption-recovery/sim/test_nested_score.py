@@ -15,9 +15,19 @@ class QuoteTimingTest(unittest.TestCase):
         self.events = [dict(task, msg="tools: delivering a task's result", turn="a", at_s=9)]
         self.hear(9.5, "算好了，")
 
-    def hear(self, seconds, text):
-        self.events.append(dict(turn="a", at_s=seconds, text=text,
+    def hear(self, seconds, text, turn="a"):
+        self.events.append(dict(turn=turn, at_s=seconds, text=text,
                                 msg="transcript: assistant segment started"))
+
+    def cut(self, seconds, turn="a"):
+        self.events.append(dict(turn=turn, at_s=seconds, msg="speak: turn truncated"))
+
+    def resume(self, seconds, turn, task="t1"):
+        self.events.append(dict(task=task, turn=turn, at_s=seconds,
+                                msg="tools: resuming interrupted quote total"))
+
+    def finish(self, seconds, turn):
+        self.events.append(dict(turn=turn, at_s=seconds, msg="speak: turn complete"))
 
     def test_split_amount_and_intro_are_separate(self):
         self.hear(11, "一共一万零")
@@ -26,6 +36,8 @@ class QuoteTimingTest(unittest.TestCase):
         self.assertEqual(q["ready_to_dispatch_ms"], 3999)
         self.assertEqual(q["ready_to_callback_ms"], 4500)
         self.assertEqual(q["ready_to_amount_segment_ms"], 6000)
+        self.assertEqual(q["amount_turn"], "a")
+        self.assertEqual(q["amount_playbacks"], 1)
 
     def test_cut_segment_is_unverified(self):
         self.hear(11, "一共10,541元。")
@@ -38,6 +50,70 @@ class QuoteTimingTest(unittest.TestCase):
     def test_wrong_price_does_not_count(self):
         self.hear(11, "110541元。")
         self.assertIsNone(quote_summary(self.call, self.events)["amount_segment_s"])
+
+    def test_linked_resume_keeps_original_callback_and_counts_once(self):
+        self.cut(10)
+        self.resume(13, "b")
+        self.resume(13, "b")  # Two markers do not imply two playbacks.
+        self.hear(14, "总共10,", "b")
+        self.hear(15, "541元。", "b")
+        self.finish(16, "b")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["callback_s"], 9.5)
+        self.assertEqual(q["amount_status"], "segment_played")
+        self.assertEqual(q["amount_turn"], "b")
+        self.assertEqual(q["amount_segment_s"], 14)
+        self.assertEqual(q["ready_to_amount_segment_ms"], 9000)
+        self.assertEqual(q["resume_turns"], ["b"])
+        self.assertEqual(q["amount_playbacks"], 1)
+        self.assertEqual(q["deliveries"], 1)
+
+    def test_recut_waits_for_new_playback_proof(self):
+        self.cut(10)
+        self.resume(12, "b")
+        self.hear(13, "一共10541元。", "b")
+        self.cut(13.1, "b")
+        self.hear(14, "10541元。", "b")  # Already queued when cut.
+        self.resume(17, "c")
+        self.hear(18, "一共一万零五百四十一元。", "c")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["amount_status"], "unverified_cut")
+        self.assertEqual(q["amount_playbacks"], 0)
+        self.finish(21, "c")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["amount_segment_s"], 18)
+        self.assertEqual(q["amount_playbacks"], 1)
+        self.assertEqual(q["amount_turn"], "c")
+        self.assertEqual(q["resume_turns"], ["b", "c"])
+
+    def test_unrelated_and_fragmented_totals_do_not_count(self):
+        self.hear(10, "总共10")
+        self.hear(11, "稍等。")
+        self.cut(11.2)
+        self.hear(12, "10541元。", "other")
+        self.finish(13, "other")
+        self.resume(14, "another", task="t2")
+        self.hear(15, "10541元。", "another")
+        self.finish(16, "another")
+        self.resume(17, "b")
+        self.hear(18, "541元。", "b")
+        self.finish(19, "b")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["amount_playbacks"], 0)
+        self.assertIsNone(q["amount_turn"])
+        self.assertEqual(q["resume_turns"], ["b"])
+
+    def test_reports_a_genuine_repeated_total(self):
+        self.hear(10, "10541元。")
+        self.hear(11, "后面还有。")
+        self.cut(11.5)
+        self.resume(14, "b")
+        self.hear(15, "还是10541元。", "b")
+        self.finish(17, "b")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["amount_segment_s"], 10)
+        self.assertEqual(q["amount_turn"], "a")
+        self.assertEqual(q["amount_playbacks"], 2)
 
     def test_non_quote(self):
         self.assertEqual(quote_summary({}, self.events)["amount_status"], "not_requested")

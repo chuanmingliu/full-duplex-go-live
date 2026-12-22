@@ -56,9 +56,10 @@ def actions_played(expected, outcomes):
     return True
 
 
-def amount_segment(segments, total):
+def amount_segments(segments, total, *, uncertain_tail=False):
+    """Yield the starting segment time of each fully played amount in one turn."""
     if not isinstance(total, (int, float)) or not math.isfinite(total):
-        return None
+        return
     # Integer RMB can be read as digits or Mandarin numerals.
     patterns = [rf"(?<![\d.]){re.escape(str(total))}(?![\d.])"]
     if 0 < total < 100000000 and int(total) == total:
@@ -79,14 +80,41 @@ def amount_segment(segments, total):
         patterns.append(rf"(?<![{numerals}]){words}(?![{numerals}])")
         patterns[0] = rf"(?<![\d.]){int(total)}(?![\d.])"
     texts = [re.sub(r"[,，\s]", "", s["text"]).replace("两", "二") for s in segments]
-    match = re.search("|".join(patterns), "".join(texts))
-    if match:
+    joined = "".join(texts)
+    # Keep the partial segment in the search to avoid matching a prefix of
+    # a longer number, but never credit words from that segment.
+    limit = len(joined) - (len(texts[-1]) if uncertain_tail and texts else 0)
+    for match in re.finditer("|".join(patterns), joined):
+        if match.end() > limit:
+            break
         pos = match.start()
         for segment, text in zip(segments, texts):
             if pos < len(text):
-                return segment["at_s"]
+                yield segment["at_s"]
+                break
             pos -= len(text)
-    return None
+
+
+RESUME_TOTAL = "tools: resuming interrupted quote total"
+
+
+def quote_playback(call, timeline, turn, total, *, resumed):
+    # Each owner has its own playback clock and cut. Never join partial
+    # figures across a question, a restart or a different quotation.
+    events = [e for e in timeline if e.get("turn") == turn]
+    cut = min((e["at_s"] for e in events if e["msg"] == "speak: turn truncated"), default=None)
+    truncated = cut is not None or any(t["turn"] == turn and t["truncated"]
+                                       for t in call.get("duplex_turn_timing") or [])
+    if truncated and cut is None:
+        return None, True, []
+    segments = sorted((e for e in events if e["msg"] == "transcript: assistant segment started"
+                       and e.get("text") and (cut is None or e["at_s"] < cut)), key=lambda e: e["at_s"])
+    # Historical captures omit completion events. Preserve the original
+    # callback metric, but require positive proof for a new resume's tail.
+    finished = any(e["msg"] == "speak: turn complete" for e in events)
+    uncertain = truncated or (resumed and not finished)
+    times = list(amount_segments(segments, total, uncertain_tail=uncertain))
+    return segments[0]["at_s"] if segments else None, truncated, times
 
 
 def quote_summary(call, timeline):
@@ -99,20 +127,22 @@ def quote_summary(call, timeline):
     dispatch = next((e for e in linked if e["kind"] == "delivered"), {})
     turn = next((e.get("turn") for e in timeline if task and e.get("task") == task
                  and e["msg"].startswith("tools: delivering")), None)
-    events = [e for e in timeline if turn and e.get("turn") == turn]
-    cut = next((e["at_s"] for e in events if e["msg"] == "speak: turn truncated"), None)
-    truncated = cut is not None or any(t["turn"] == turn and t["truncated"]
-                                       for t in call.get("duplex_turn_timing") or [])
-    segments = sorted((e for e in events if e["msg"] == "transcript: assistant segment started"
-                       and e.get("text") and (cut is None or e["at_s"] < cut)), key=lambda e: e["at_s"])
-    # On a cut turn, the final segment may have played only a prefix. A
-    # subsequent segment start confirms that the preceding segment played.
-    if truncated and cut is None:
-        segments = []
-    amount_at = amount_segment(segments[:-1] if truncated else segments, result.get("total"))
+    resumes = list(dict.fromkeys(e["turn"] for e in timeline
+                                if task and e["msg"] == RESUME_TOTAL and e.get("task") == task
+                                and e.get("turn") and e["turn"] != turn))
+    callback, truncated, amounts = None, False, []
+    for owner in ([turn] if turn else []) + resumes:
+        start, cut, times = quote_playback(call, timeline, owner, result.get("total"),
+                                          resumed=owner != turn)
+        if owner == turn:
+            callback = start
+        truncated |= cut
+        amounts.extend((at, owner) for at in times)
+    amount_at, amount_turn = min(amounts, default=(None, None))
     q = dict(task=task, submitted_s=request.get("t_s"), ready_s=result.get("t_s"),
-             dispatch_s=dispatch.get("t_s"), callback_s=segments[0]["at_s"] if segments else None,
+             dispatch_s=dispatch.get("t_s"), callback_s=callback,
              total=result.get("total"), amount_segment_s=amount_at,
+             amount_turn=amount_turn, amount_playbacks=len(amounts), resume_turns=resumes,
              amount_status=("segment_played" if amount_at is not None else "unverified_cut"
                             if truncated else "unverified" if task else "not_requested"),
              submissions=len(requests), deliveries=sum(e["kind"] == "delivered" for e in tasks))
@@ -167,7 +197,8 @@ def score(folder):
     for event in events:
         key = event.get("msg", "")
         if not key.startswith(("turn: obligation", "tools: task submitted", "tools: task done",
-                               "tools: delivering", "speak: turn truncated", "transcript: assistant segment started")):
+                               "tools: delivering", RESUME_TOTAL, "speak: turn truncated",
+                               "speak: turn complete", "transcript: assistant segment started")):
             continue
         t = dt.datetime.fromisoformat(event.get("play_at", event["time"]))
         timeline.append(dict(at_s=round((t-zero).total_seconds(), 3),

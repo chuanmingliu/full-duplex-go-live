@@ -63,7 +63,8 @@ type PlaybackReport struct {
 	TotalMS    int64
 	// SpokenText is the prefix of the turn the user actually heard. This, not
 	// the full generated text, is what belongs in conversation history.
-	SpokenText string
+	SpokenText    string
+	completedText string // On truncation, excludes the estimated partial span.
 }
 
 type TruncationReport = PlaybackReport
@@ -481,6 +482,7 @@ func (p *Player) Interrupt() {
 	totalMS := p.emittedMS
 	owner, ownerGen, ownerRevision := p.owner, p.activeGen, p.activeRevision
 	text := p.spokenPrefixLocked(playedMS)
+	completed, _ := p.playbackBoundaryLocked(playedMS)
 	p.queue = nil
 	p.resetTurnLocked()
 	p.setSpeakingLocked(false)
@@ -490,7 +492,7 @@ func (p *Player) Interrupt() {
 		TurnID:     turnID,
 		PlayedMS:   int64(playedMS),
 		TotalMS:    int64(totalMS),
-		SpokenText: text,
+		SpokenText: text, completedText: completed,
 	})
 }
 
@@ -537,6 +539,7 @@ func (p *Player) closeWithReport() PlaybackReport {
 		played := p.heardMSLocked()
 		report = PlaybackReport{owner: p.owner, Generation: p.activeGen, Revision: p.activeRevision,
 			TurnID: p.activeTurn, PlayedMS: int64(played), TotalMS: int64(p.emittedMS), SpokenText: p.spokenPrefixLocked(played)}
+		report.completedText, _ = p.playbackBoundaryLocked(played)
 	}
 	p.closed = true
 	p.queue = nil
@@ -587,6 +590,7 @@ func (p *Player) ensureTurnLocked(seg Segment) TruncationReport {
 	previous := TruncationReport{owner: p.owner, Generation: p.activeGen, Revision: p.activeRevision,
 		TurnID: p.activeTurn, PlayedMS: int64(heard), TotalMS: int64(p.emittedMS),
 		SpokenText: p.spokenPrefixLocked(heard)}
+	previous.completedText, _ = p.playbackBoundaryLocked(heard)
 	p.resetTurnLocked()
 	// Keep dropTurn: a late backchannel producer must stay dropped.
 	p.activeTurn, p.owner = seg.TurnID, seg.owner
@@ -676,10 +680,11 @@ func (p *Player) markSegment(gen *Generation, seg Segment) {
 	p.mu.Unlock()
 
 	p.reportTruncation(TruncationReport{owner: owner, Generation: ownerGen, Revision: ownerRevision,
-		TurnID:     turnID,
-		PlayedMS:   int64(totalMS),
-		TotalMS:    int64(totalMS),
-		SpokenText: spoken,
+		TurnID:        turnID,
+		PlayedMS:      int64(totalMS),
+		TotalMS:       int64(totalMS),
+		SpokenText:    spoken,
+		completedText: spoken,
 	})
 }
 
@@ -830,10 +835,11 @@ func (p *Player) finishTurn(gen *Generation, seg Segment) {
 
 	if graced {
 		p.reportTruncation(TruncationReport{owner: owner, Generation: ownerGen, Revision: ownerRevision,
-			TurnID:     seg.TurnID,
-			PlayedMS:   int64(totalMS),
-			TotalMS:    int64(totalMS),
-			SpokenText: text,
+			TurnID:        seg.TurnID,
+			PlayedMS:      int64(totalMS),
+			TotalMS:       int64(totalMS),
+			SpokenText:    text,
+			completedText: text,
 		})
 		return
 	}
