@@ -29,6 +29,10 @@ class QuoteTimingTest(unittest.TestCase):
     def finish(self, seconds, turn):
         self.events.append(dict(turn=turn, at_s=seconds, msg="speak: turn complete"))
 
+    def progress(self, seconds, turn, task="t1", status="complete", reason="total_played"):
+        self.events.append(dict(turn=turn, at_s=seconds, task=task, status=status, reason=reason,
+                                msg="quote: delivery progress"))
+
     def test_split_amount_and_intro_are_separate(self):
         self.hear(11, "一共一万零")
         self.hear(12, "五百四十一元。")
@@ -58,6 +62,7 @@ class QuoteTimingTest(unittest.TestCase):
         self.hear(14, "总共10,", "b")
         self.hear(15, "541元。", "b")
         self.finish(16, "b")
+        self.progress(16, "b")
         q = quote_summary(self.call, self.events)
         self.assertEqual(q["callback_s"], 9.5)
         self.assertEqual(q["amount_status"], "segment_played")
@@ -65,8 +70,48 @@ class QuoteTimingTest(unittest.TestCase):
         self.assertEqual(q["amount_segment_s"], 14)
         self.assertEqual(q["ready_to_amount_segment_ms"], 9000)
         self.assertEqual(q["resume_turns"], ["b"])
+        self.assertEqual(q["inline_turns"], [])
         self.assertEqual(q["amount_playbacks"], 1)
         self.assertEqual(q["deliveries"], 1)
+
+    def test_inline_total_in_followup_is_verified_once(self):
+        self.cut(10)
+        self.progress(10, "a", status="interrupted", reason="total_interrupted")
+        self.hear(11.225, "交强险是必须买的，", "b")
+        self.hear(12.603, "这个方案里已经包含了。总价是10541元。", "b")
+        self.finish(16.493, "b")
+        self.progress(16.493, "b")
+        self.progress(16.493, "b")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["callback_s"], 9.5)
+        self.assertEqual(q["amount_segment_s"], 12.603)
+        self.assertEqual(q["ready_to_amount_segment_ms"], 7603)
+        self.assertEqual(q["amount_turn"], "b")
+        self.assertEqual(q["amount_status"], "segment_played")
+        self.assertEqual(q["amount_playbacks"], 1)
+        self.assertEqual(q["deliveries"], 1)
+        self.assertEqual(q["resume_turns"], [])
+        self.assertEqual(q["inline_turns"], ["b"])
+
+    def test_inline_total_requires_task_link_amount_and_playback(self):
+        self.cut(10)
+        self.hear(11, "总价是10541元。", "b")
+        self.finish(13, "b")
+        self.progress(13, "b", task="t2")
+        self.progress(13, "b", reason="other")
+        self.progress(13, "b", status="interrupted")
+        self.hear(14, "总价是10542元。", "c")
+        self.finish(16, "c")
+        self.progress(16, "c")
+        self.hear(17, "总价是10541元。", "d")
+        self.cut(17.1, "d")
+        self.progress(17.1, "d")
+        self.hear(18, "总价是10541元。", "e")
+        self.progress(18, "e")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["amount_status"], "unverified_cut")
+        self.assertEqual(q["amount_playbacks"], 0)
+        self.assertEqual(q["inline_turns"], [])
 
     def test_recut_waits_for_new_playback_proof(self):
         self.cut(10)

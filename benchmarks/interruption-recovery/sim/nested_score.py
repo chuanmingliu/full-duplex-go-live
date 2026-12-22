@@ -96,6 +96,7 @@ def amount_segments(segments, total, *, uncertain_tail=False):
 
 
 RESUME_TOTAL = "tools: resuming interrupted quote total"
+QUOTE_PROGRESS = "quote: delivery progress"
 
 
 def quote_playback(call, timeline, turn, total, *, resumed):
@@ -130,12 +131,28 @@ def quote_summary(call, timeline):
     resumes = list(dict.fromkeys(e["turn"] for e in timeline
                                 if task and e["msg"] == RESUME_TOTAL and e.get("task") == task
                                 and e.get("turn") and e["turn"] != turn))
+    # A follow-up answer may finish the quote without a scripted resume.
+    # The task's total_played event links that turn, not the number alone.
+    cut_at = min((e["at_s"] for e in timeline if turn and e.get("turn") == turn
+                  and e["msg"] == "speak: turn truncated"), default=None)
+    confirmations = {e["turn"]: e["at_s"] for e in timeline
+                     if cut_at is not None and e["msg"] == QUOTE_PROGRESS and e.get("task") == task
+                     and e.get("status") == "complete" and e.get("reason") == "total_played"
+                     and e.get("turn") and e["turn"] != turn and e["turn"] not in resumes}
+    inline = []
     callback, truncated, amounts = None, False, []
-    for owner in ([turn] if turn else []) + resumes:
+    for owner in ([turn] if turn else []) + resumes + list(confirmations):
         start, cut, times = quote_playback(call, timeline, owner, result.get("total"),
                                           resumed=owner != turn)
         if owner == turn:
             callback = start
+        elif owner in confirmations:
+            if cut or not times or start < cut_at:
+                continue
+            if not any(e["msg"] == "speak: turn complete" and e.get("turn") == owner
+                       and times[-1] <= e["at_s"] <= confirmations[owner] for e in timeline):
+                continue
+            inline.append(owner)
         truncated |= cut
         amounts.extend((at, owner) for at in times)
     amount_at, amount_turn = min(amounts, default=(None, None))
@@ -143,6 +160,7 @@ def quote_summary(call, timeline):
              dispatch_s=dispatch.get("t_s"), callback_s=callback,
              total=result.get("total"), amount_segment_s=amount_at,
              amount_turn=amount_turn, amount_playbacks=len(amounts), resume_turns=resumes,
+             inline_turns=inline,
              amount_status=("segment_played" if amount_at is not None else "unverified_cut"
                             if truncated else "unverified" if task else "not_requested"),
              submissions=len(requests), deliveries=sum(e["kind"] == "delivered" for e in tasks))
@@ -197,13 +215,13 @@ def score(folder):
     for event in events:
         key = event.get("msg", "")
         if not key.startswith(("turn: obligation", "tools: task submitted", "tools: task done",
-                               "tools: delivering", RESUME_TOTAL, "speak: turn truncated",
+                               "tools: delivering", RESUME_TOTAL, QUOTE_PROGRESS, "speak: turn truncated",
                                "speak: turn complete", "transcript: assistant segment started")):
             continue
         t = dt.datetime.fromisoformat(event.get("play_at", event["time"]))
         timeline.append(dict(at_s=round((t-zero).total_seconds(), 3),
                              **{k: event[k] for k in ("msg", "turn", "source", "depth", "task", "text",
-                                                      "waited_for_gap_ms") if k in event}))
+                                                      "waited_for_gap_ms", "status", "reason") if k in event}))
         if key == "turn: obligation resuming":
             resumed[event["turn"]] = event["source"]
         if key == "speak: turn truncated":
