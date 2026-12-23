@@ -11,6 +11,10 @@ type quoteTotalPlayback struct {
 	pending bool
 }
 
+func (p quoteTotalPlayback) readout() string {
+	return "这份方案的总保费是" + p.amount + "元。"
+}
+
 func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackReport, truncated bool) {
 	if d.status == "paused" || d.status == "cancelled" {
 		return
@@ -44,9 +48,17 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 		d.coverage = nil
 	}
 	changed := priceOnly || d.noteCoveragePlayed(turn.ID, text, truncated)
+	var totalPlayed bool
+	if owner && turn.Scripted && d.revisedBreakdown {
+		// A completed line premium may equal the total. Only the scripted
+		// final span is a receipt for the separate total announcement.
+		totalPlayed = strings.HasSuffix(quotePlaybackText(text), quotePlaybackText(total.readout()))
+	} else {
+		totalPlayed = containsQuoteTotal(text, total.amount)
+	}
 	reason := "coverage_played"
 	switch {
-	case (total.heardBy == "" || total.heardBy == turn.ID) && containsQuoteTotal(text, total.amount):
+	case (total.heardBy == "" || total.heardBy == turn.ID) && totalPlayed:
 		total.heardBy = turn.ID
 		total.pending = false
 		reason = "total_played"
@@ -120,7 +132,7 @@ func (e *Engine) speakRemainingQuote(turn *Turn, d *quoteDelivery) {
 	parts := d.unheardCoverage()
 	details := len(parts)
 	if d.total.pending {
-		parts = append(parts, "这份方案的总保费是"+d.total.amount+"元。")
+		parts = append(parts, d.total.readout())
 	}
 	turn.Readout = strings.Join(parts, "")
 	turn.AppendResponse(turn.Opening + turn.Readout)

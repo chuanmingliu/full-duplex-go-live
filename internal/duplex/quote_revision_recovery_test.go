@@ -143,3 +143,32 @@ func TestRevisedCoverageScopeBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// An item premium may equal the whole quote. Only the last scripted span
+// tells the caller the total, even when both spans say the same number.
+func TestRevisedLinePremiumIsNotTotalReceipt(t *testing.T) {
+	e, original := freeQuote(t)
+	task := original.quoteDelivery.task
+	task.Result.Output = []byte(`{"status":"quote","total":3300,"lines":[{"coverage":"玻璃险","choice":"国产","premium":3300}]}`)
+	e.tools.readoutScope = quoteScopeRequestState{task: task.ID, revisedBreakdown: true}
+	cb := &Turn{ID: "revision", QuoteResult: true}
+	e.startQuoteDelivery(task, cb)
+	d := cb.quoteDelivery
+	cb.Scripted = true
+	const premium = "玻璃险国产，保费3300元。"
+	const total = "这份方案的总保费是3300元。"
+	cb.Readout = premium + total
+	if got := strings.Join(d.unheardCoverage(), ""); got != premium || d.total.amount != "3300" {
+		t.Fatalf("unexpected fixture: %q %+v", got, d.total)
+	}
+	e.noteQuotePlayback(cb, PlaybackReport{SpokenText: cb.Readout, completedText: premium}, true)
+	if d.coverageRemaining() != 0 || !d.total.pending || d.total.heardBy != "" || d.status != "interrupted" {
+		t.Fatalf("cut before total retired its receipt: coverage=%d status=%s total=%+v", d.coverageRemaining(), d.status, d.total)
+	}
+	retry := &Turn{ID: "retry", Scripted: true, QuoteResult: true, Readout: total, quoteDelivery: d, quoteDeliveryEpoch: d.epoch}
+	d.total.owner = retry.ID
+	e.noteQuotePlayback(retry, PlaybackReport{SpokenText: total}, false)
+	if d.total.pending || d.total.heardBy != retry.ID || d.status != "complete" {
+		t.Fatalf("missed the replayed total: %+v", d.total)
+	}
+}
