@@ -135,7 +135,8 @@ func TestQuoteTotalPacedRecovery(t *testing.T) {
 	hear("赔付的上限")
 	hear("这份方案的总")
 	cut("免赔额是什么意思？")
-	hear("自己承担")
+	hear("免赔额就是理赔时")
+	hear("自己承担的损失金额")
 	hear("4543元")
 	waitFor(t, "complete price receipt", 3*time.Second, func() bool {
 		ready := make(chan bool, 1)
@@ -145,7 +146,8 @@ func TestQuoteTotalPacedRecovery(t *testing.T) {
 		})
 		return <-ready
 	})
-	if exec.calls.Load() != 1 || llm.n.Load() != 4 {
+	// The deductible question uses the local definition and no fourth completion.
+	if exec.calls.Load() != 1 || llm.n.Load() != 3 {
 		t.Fatalf("unexpected retries: tool=%d model=%d", exec.calls.Load(), llm.n.Load())
 	}
 }

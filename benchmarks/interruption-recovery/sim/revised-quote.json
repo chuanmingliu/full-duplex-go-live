@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "id": "revised-quote",
+  "language": "zh-CN",
+  "persona": "你是车主。开场已问原方案报价。脚本替你改三者险、确认其他不变、问免赔额。不要重问、催报价、索要明细、提醒对方继续或代对方作答。听完新方案和总价后，只在电话里继续咨询车险，按回答自然追问，一次一件事。可以问剐蹭、报案、拍照、定损、赔付、续保、电子保单、发票、过户、车船税、异地维修、救援、补办、批改、续保资料、赔款进度、停车受损、涉水、玻璃、赔付材料、维修、续保折扣、保单生效、里程。不购买，不提供个人信息。",
+  "goal": "听清三者险改为四百万后的保障和总价，再问二十五个不同的车险问题。",
+  "greeting": "那你报价多少钱？",
+  "actions": [
+    {
+      "id": "change-limit",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 18500,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "等一下，三者险改成四百万。",
+      "max_hold_ms": 5000
+    },
+    {
+      "id": "confirm-change",
+      "trigger": "remote_speech_ended",
+      "occurrence": 1,
+      "after_ms": 0,
+      "require_remote_speaking": false,
+      "kind": "speak",
+      "text": "其他都不变，帮我重新报价。算完先说一声算好了。",
+      "max_hold_ms": 5000,
+      "requires_played": "change-limit"
+    },
+    {
+      "id": "ask-deductible",
+      "trigger": "remote_phrase_heard",
+      "phrase": "算好",
+      "occurrence": 1,
+      "after_ms": 0,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "免赔额是什么意思？",
+      "max_hold_ms": 5000
+    }
+  ],
+  "facts": {},
+  "max_duration_ms": 300000,
+  "max_remote_turns": 80,
+  "answer_delay_ms": 700,
+  "idle_timeout_ms": 30000,
+  "ordinary_reply_quiet_ms": 2700,
+  "hangup_after_goal": false,
+  "retain_audio": false,
+  "retain_transcript": true,
+  "expected_outcome": "conversation"
+}

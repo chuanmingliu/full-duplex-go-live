@@ -48,8 +48,10 @@ func (e *Engine) pendingQuoteDirection(turn *Turn) string {
 }
 
 type quoteScopeRequestState struct {
-	task      string
-	priceOnly bool
+	revisedBreakdown bool
+	announce         bool
+	task             string
+	priceOnly        bool
 }
 
 // This runs only on committed caller input. A speculative transcript must
@@ -58,16 +60,27 @@ func (e *Engine) rememberQuoteScope(turn *Turn) {
 	if !e.opts.Cfg.Duplex.QuoteInterruptionRecovery || e.tools == nil {
 		return
 	}
+	priceOnly := quotePriceOnly.MatchString(turn.Transcript)
+	if p := e.tools.quoteRevision; p != nil && priceOnly {
+		p.ResumeBreakdown = false
+	}
 	id := e.pendingQuoteID()
 	if id == "" {
 		return
 	}
-	priceOnly := quotePriceOnly.MatchString(turn.Transcript)
+	if e.tools.readoutScope.task == id && readyRequested(turn.Transcript) {
+		e.tools.readoutScope.announce = true
+	}
 	// A separate product question ("交强险保什么？") is answered now. It
 	// must not widen a previously narrowed callback to the entire plan.
 	text := NormalizePhrase(turn.Transcript)
 	direction := quoteCoverageDirection.MatchString(text) || (quoteDirection(turn.Transcript) != "" && coverageRequest.MatchString(text))
 	if priceOnly || direction || (coverageRequest.MatchString(text) && (strings.Contains(text, "方案") || strings.Contains(text, "保障范围"))) {
-		e.tools.readoutScope = quoteScopeRequestState{task: id, priceOnly: priceOnly}
+		scope := e.tools.readoutScope
+		if scope.task != id {
+			scope = quoteScopeRequestState{task: id}
+		}
+		scope.priceOnly = priceOnly
+		e.tools.readoutScope = scope
 	}
 }

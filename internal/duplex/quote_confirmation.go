@@ -16,15 +16,16 @@ const quoteConfirmationInstructions = `本通话开启后续报价确认。已�
 const quoteRevisionSaved = `本次提交已登记，尚未计算。不要重复提交已登记的相同参数或已处理的 request_id。若主提示仍列有尚未登记的要求，先处理其余要求；否则直接依据 pending_revision 复述具体保障和选项，自然询问还有哪些保障需要调整，等待来电人的下一次发言。本轮已经完整问过就结束，不重复询问。不概括调整项数，不说正在计算。`
 
 type pendingQuoteRevision struct {
-	NeedsMedical bool             `json:"needs_medical_scope_or_limit,omitempty"`
-	MedicalScope string           `json:"medical_scope,omitempty"`
-	ID           string           `json:"revision_id"`
-	Config       map[string]any   `json:"config,omitempty"`
-	Selection    map[string]any   `json:"selection,omitempty"`
-	Configs      []map[string]any `json:"configs,omitempty"`
-	Memory       json.RawMessage  `json:"-"`
-	PlanVersion  int              `json:"-"`
-	TurnID       string           `json:"-"`
+	ResumeBreakdown bool             `json:"-"`
+	NeedsMedical    bool             `json:"needs_medical_scope_or_limit,omitempty"`
+	MedicalScope    string           `json:"medical_scope,omitempty"`
+	ID              string           `json:"revision_id"`
+	Config          map[string]any   `json:"config,omitempty"`
+	Selection       map[string]any   `json:"selection,omitempty"`
+	Configs         []map[string]any `json:"configs,omitempty"`
+	Memory          json.RawMessage  `json:"-"`
+	PlanVersion     int              `json:"-"`
+	TurnID          string           `json:"-"`
 }
 
 func (e *Engine) confirmsQuoteRevisions() bool {
@@ -351,6 +352,7 @@ func (e *Engine) stageQuoteRequest(turn *Turn, config map[string]any, configs []
 	if pending != nil && reflect.DeepEqual(config, pending.Config) && reflect.DeepEqual(configs, pending.Configs) && e.quoteRevisionCurrent(pending, memory) {
 		return revisionReply("awaiting_confirmation", quoteRevisionSaved, pending)
 	}
+	resume := e.revisionNeedsBreakdown(pending, turn, memory)
 	e.tools.quoteRevisionSerial++
 	pending = &pendingQuoteRevision{ID: fmt.Sprintf("revision-%d", e.tools.quoteRevisionSerial), Config: config, Configs: configs, Memory: append(json.RawMessage(nil), memory...), PlanVersion: e.quotePlanVersion("quote_total"), TurnID: turn.ID}
 	if len(config) > 0 {
@@ -367,8 +369,9 @@ func (e *Engine) stageQuoteRequest(turn *Turn, config map[string]any, configs []
 		}
 		pending.Selection = base.Quote
 	}
+	pending.ResumeBreakdown = resume && len(configs) == 0
 	e.tools.quoteRevision = pending
-	if delivery := e.currentQuoteDelivery(); delivery != nil {
+	if delivery := e.currentQuoteDelivery(); delivery != nil && delivery.status != "cancelled" && delivery.status != "superseded" {
 		delivery.status = "paused"
 		delivery.epoch++
 		e.traceQuoteDelivery(delivery, turn.ID, "revision_pending")

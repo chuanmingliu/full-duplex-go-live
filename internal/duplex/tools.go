@@ -904,6 +904,7 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 	}
 	c = e.normalizeQuoteCall(c)
 	previousConfirmation := ts.confirmedRevision
+	stagedRevision := ts.quoteRevision
 	var response string
 	c, response = e.prepareQuoteRevision(job.turn, c)
 	if response != "" {
@@ -950,6 +951,7 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		if e.confirmsQuoteRevisions() {
 			ts.quoteTaskID = task.ID
 			ts.quoteTaskRevision = ts.quoteRevisionSerial
+			ts.bindRevisedBreakdown(stagedRevision, task.ID, job.turn)
 		}
 	}
 	ts.tasks[task.ID] = task
@@ -1156,6 +1158,9 @@ func (e *Engine) maybeDeliver() {
 		ts.lastResult, ts.lastResultTurn, ts.lastResultCut, ts.lastResultHeard = task, turn.ID, false, ""
 		ts.lastResultComplete = false
 		e.startQuoteDelivery(task, turn)
+	}
+	if current && e.playRevisedBreakdown(turn) {
+		return
 	}
 	e.beginGeneration(turn, "task_result", false)
 }

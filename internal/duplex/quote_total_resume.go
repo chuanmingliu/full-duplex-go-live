@@ -23,7 +23,14 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 	owner := turn.ID == total.owner
 	if owner && turn.ID == d.initialTurn {
 		if truncated {
-			d.coverage = interruptedCoverage(d, turn)
+			// For a confirmed revision, retain only the new tool's lines. A
+			// generated draft may be incomplete or refer to displaced amounts.
+			if !d.revisedBreakdown {
+				d.coverage = interruptedCoverage(d, turn)
+			} else if !d.priceOnly && len(d.coverage) == 0 {
+				// A late cut can replace a provisional natural completion.
+				d.coverage = revisedBreakdown(quotedLines(d))
+			}
 		} else {
 			// Only arm a continuation on an interruption. An uninterrupted
 			// free-form callback decides how much detail the caller needs.
@@ -90,28 +97,35 @@ func (e *Engine) maybeResumeQuoteTotal() {
 		return
 	}
 
-	parts := d.unheardCoverage()
-	details := len(parts)
-	if d.total.pending {
-		parts = append(parts, "这份方案的总保费是"+d.total.amount+"元。")
-	}
 	// Keep ownership through synthesis. A barge-in before the first frame
 	// can cancel this turn without producing a playback receipt.
 	turn := e.tracker.Begin("", false)
 	turn.Scripted, turn.QuoteResult = true, true
-	turn.Readout = strings.Join(parts, "")
 	turn.quoteDelivery, turn.quoteDeliveryEpoch = d, d.epoch
 	d.total.owner = turn.ID
 	e.specTurn = nil
 	e.commitTurn(turn)
-	if details > 0 {
+	if details := d.coverageRemaining(); details > 0 {
 		e.log.Info("tools: resuming interrupted quote coverage", "task", d.task.ID, "turn", turn.ID, "points", details)
 	}
 	if d.total.pending {
 		e.log.Info("tools: resuming interrupted quote total", "task", d.task.ID, "turn", turn.ID)
 	}
-	turn.AppendResponse(turn.Readout)
+	e.speakRemainingQuote(turn, d)
+}
+
+// Use the same clause boundaries on first delivery and after a cut. Only
+// the server's completed playback spans retire choices or the total.
+func (e *Engine) speakRemainingQuote(turn *Turn, d *quoteDelivery) {
+	parts := d.unheardCoverage()
+	details := len(parts)
+	if d.total.pending {
+		parts = append(parts, "这份方案的总保费是"+d.total.amount+"元。")
+	}
+	turn.Readout = strings.Join(parts, "")
+	turn.AppendResponse(turn.Opening + turn.Readout)
 	pipe := e.newSpeechPipe(turn, false)
+	pipe.PushFixed(turn.Opening, false)
 	for i, part := range parts {
 		// One playback span per point. A second cut retires only finished
 		// clauses, and only the amount carries the price-readout timestamp.

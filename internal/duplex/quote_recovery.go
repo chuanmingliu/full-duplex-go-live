@@ -21,6 +21,7 @@ type quoteDelivery struct {
 	sections          []quoteSection
 	total             quoteTotalPlayback
 	coverageRequested bool
+	revisedBreakdown  bool
 	priceOnly         bool
 	coverage          []coveragePoint
 	interruptions     int
@@ -72,13 +73,7 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 		// on ownership, then let a natural completion or verified amount retire it.
 		if amount := recoverableQuoteTotal(task); amount != "" {
 			delivery.total = quoteTotalPlayback{amount: amount, owner: turn.ID, pending: true}
-			delivery.coverageRequested, delivery.priceOnly = e.quoteCoverageScope(turn)
-			if scope := e.tools.readoutScope; scope.task != "" && scope.task == task.ID {
-				delivery.coverageRequested, delivery.priceOnly = !scope.priceOnly, scope.priceOnly
-			}
-			if delivery.coverageRequested {
-				delivery.coverage = coverageSummary(quotedLines(delivery), nil)
-			}
+			e.prepareQuoteCoverage(delivery, turn)
 		}
 	}
 	for i, text := range quoteSections(turn.Readout) {
