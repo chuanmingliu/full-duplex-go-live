@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 
+	"github.com/chuanmingliu/golive/internal/live"
 	"github.com/chuanmingliu/golive/internal/provider"
 	"github.com/chuanmingliu/golive/internal/tools"
 )
@@ -82,4 +83,22 @@ func (e *Engine) consumePriceInvitation(turn *Turn) {
 		e.hold.interruption = nil
 	}
 	turn.interruption = nil
+}
+
+// A repair can be split just after "I understand". Retire only a single
+// answered duration question, and only on explicit acceptance. A filler,
+// an estimate in a draft or a second part to the question is not enough.
+var durationQuestion = regexp.MustCompile(`^(?:请问)?(?:这份|这个|那)?(?:车险|保险|保障|保单|方案)?(?:是|一般|能|可以)?保?(?:多久|多少天|多少年|几天|几年|几个月)[啊呢呀]?$`)
+var durationStatement = regexp.MustCompile(`^(?:这份|这个)?(?:车险|保险|保障|保单|方案)?(?:期限|期间|保障期)?(?:都|一般)?(?:是|为|保|保障)?[零一二两三四五六七八九十百千0-9]+(?:天|个月|年)(?:期)?的?[哈啊哦]?$`)
+var acceptsAnswer = regexp.MustCompile(`^(?:嗯|哦|好|好的)*我?(?:知道|明白|懂)了?[啊呀啦哦]?`)
+
+func acceptedDuration(cp *live.InterruptionContext, current string) bool {
+	if cp.Completed == "" || !durationQuestion.MatchString(NormalizePhrase(cp.Request)) {
+		return false
+	}
+	ack := acceptsAnswer.FindString(current)
+	if ack == "" || (ack != current && !initialPriceRequest.MatchString(current[len(ack):])) {
+		return false
+	}
+	return durationStatement.MatchString(NormalizePhrase(cp.Completed))
 }

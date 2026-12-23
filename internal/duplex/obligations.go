@@ -168,7 +168,7 @@ func (q *obligationQueue) ownsRetry(cp *live.InterruptionContext) bool {
 }
 
 func needsSeparateAnswer(cp *live.InterruptionContext, current string) bool {
-	if definitionHeard(cp) || comparisonHeard(cp.Request, cp.Completed) {
+	if definitionHeard(cp) || comparisonHeard(cp.Request, cp.Completed) || acceptedDuration(cp, current) {
 		return false
 	}
 	if unansweredRequest(cp.Request) {

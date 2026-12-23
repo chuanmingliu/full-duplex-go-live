@@ -152,3 +152,28 @@ func TestPriceInvitationPreservesSubstantiveAnswers(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptedDurationBeforePrice(t *testing.T) {
+	for _, tc := range []struct {
+		request, completed, next string
+		wantRetry                bool
+	}{
+		{"车险是保多少天？", "车险都是一年期的，", "我知道。", false},
+		{"保多久？", "保险期限是十二个月。", "我明白了啊。", false},
+		{"车险保多久？", "保一年。", "我知道啊，我说多少钱？", false},
+		{"车险是保多少天？", "", "我知道。", true},
+		{"保险保多久？", "我帮您看看，", "知道了。", true},
+		{"保多久？", "我先确认一下是不是一年。", "我知道。", true},
+		{"保多久？", "保一年。", "嗯。", true},
+		{"保多久？", "保一年。", "我知道，继续讲。", true},
+		{"保多久？", "保一年。", "我知道吗？", true},
+		{"保多久？", "保一年。", "我不知道。", true},
+		{"车险保多久，怎么续？", "保一年。", "我知道。", true},
+		{"解释下保险费和期限的关系？", "保一年。", "我知道。", true},
+	} {
+		cp := &live.InterruptionContext{Request: tc.request, Completed: tc.completed, Segment: "今天正好可以报价。"}
+		if got := needsSeparateAnswer(cp, NormalizePhrase(tc.next)); got != tc.wantRetry {
+			t.Errorf("retry=%v for %q / %q / %q", got, tc.request, tc.completed, tc.next)
+		}
+	}
+}

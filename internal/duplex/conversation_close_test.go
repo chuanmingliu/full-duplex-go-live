@@ -83,6 +83,8 @@ func TestCloseRequiresCallerAndPlayedFarewell(t *testing.T) {
 		{"busy without farewell", "我这会儿忙，先说到这儿吧。", "您先忙，改天再联系。", false, false, true},
 		{"goodbye", "好，就这样，拜拜。", "好的，再见。", false, false, true},
 		{"english", "I have to go.", "Okay, goodbye.", false, false, true},
+		{"no delay farewell", "我这会儿忙。", "好的，那就先不耽误您了。", false, false, true},
+		{"interrupted farewell", "我这会儿忙。", "好的，那就先不耽误您了。", true, false, false},
 		{"no answer", "我这会儿忙。", "明白了。", false, false, false},
 		{"negated", "我现在不忙，继续吧。", busyClosing, false, false, false},
 		{"pause", "我这会儿忙，稍等一下。", busyClosing, false, false, false},
