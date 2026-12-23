@@ -1,7 +1,9 @@
 package duplex
 
-// The callback owns the total until a playback receipt proves delivery.
-// A later answer can supply it too. Never resubmit a pricing task to say it.
+import "strings"
+
+// Price and coverage share the callback's lifetime, but have independent
+// playback receipts. A follow-up may supply the price before the details.
 type quoteTotalPlayback struct {
 	amount  string
 	owner   string
@@ -10,47 +12,70 @@ type quoteTotalPlayback struct {
 }
 
 func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackReport, truncated bool) {
-	total := &d.total
 	if d.status == "paused" || d.status == "cancelled" {
 		return
 	}
+	total := &d.total
 	text := r.SpokenText
 	if truncated {
 		text = r.completedText
 	}
-	if total.heardBy != "" && total.heardBy != turn.ID {
-		return
+	owner := turn.ID == total.owner
+	if owner && turn.ID == d.initialTurn {
+		if truncated {
+			d.coverage = interruptedCoverage(d, turn)
+		} else {
+			// Only arm a continuation on an interruption. An uninterrupted
+			// free-form callback decides how much detail the caller needs.
+			d.coverage = nil
+		}
 	}
-	if containsQuoteTotal(text, total.amount) {
+	// An explicit narrower request replaces only the unfinished details.
+	priceOnly := !owner && len(d.coverage) > 0 && quotePriceOnly.MatchString(turn.Transcript)
+	if priceOnly {
+		d.priceOnly = true
+		d.coverage = nil
+	}
+	changed := priceOnly || d.noteCoveragePlayed(turn.ID, text, truncated)
+	reason := "coverage_played"
+	switch {
+	case (total.heardBy == "" || total.heardBy == turn.ID) && containsQuoteTotal(text, total.amount):
 		total.heardBy = turn.ID
 		total.pending = false
-		d.status = "complete"
-		e.traceQuoteDelivery(d, turn.ID, "total_played")
-		return
-	}
-	if !truncated && turn.ID == total.owner {
-		// A natural answer without a price is not an interrupted callback.
-		total.pending = false
-		return
-	}
-	if truncated && (turn.ID == total.owner || turn.ID == total.heardBy) {
+		reason = "total_played"
+	case truncated && (turn.ID == total.heardBy || owner && total.heardBy == ""):
 		total.heardBy = ""
 		total.pending = true
-		d.status = "interrupted"
-		d.interruptions++
-		e.traceQuoteDelivery(d, turn.ID, "total_interrupted")
+		reason = "total_interrupted"
+	case truncated && owner:
+		reason = "coverage_interrupted"
+	case !truncated && owner:
+		// An uninterrupted initial answer may intentionally omit the price.
+		if turn.ID == d.initialTurn {
+			total.pending = false
+		}
+	case !changed:
+		return
 	}
+	if truncated && owner {
+		d.interruptions++
+	}
+	if total.pending || d.coverageRemaining() != 0 {
+		d.status = "interrupted"
+	} else {
+		d.status = "complete"
+	}
+	e.traceQuoteDelivery(d, turn.ID, reason)
 }
 
-// Called after pending caller answers, interrupted explanations, and tool
-// continuations. An idle pipe by itself is not proof the follow-up played.
+// Only resume after higher-priority answers have actually finished playing.
 func (e *Engine) maybeResumeQuoteTotal() {
 	ts := e.tools
-	if ts == nil || ts.quoteDelivery == nil || !ts.quoteDelivery.total.pending {
+	if ts == nil || ts.quoteDelivery == nil {
 		return
 	}
 	d := ts.quoteDelivery
-	if (d.status != "interrupted" && d.status != "pending") || ts.quoteRevision != nil ||
+	if (d.status != "interrupted" && d.status != "pending") || (!d.total.pending && d.coverageRemaining() == 0) || ts.quoteRevision != nil ||
 		d.task.Cancelled() || (ts.quoteTaskID != "" && (ts.quoteTaskID != d.task.ID || ts.quoteTaskRevision != ts.quoteRevisionSerial)) {
 		return
 	}
@@ -65,18 +90,32 @@ func (e *Engine) maybeResumeQuoteTotal() {
 		return
 	}
 
-	// Keep the obligation until the receipt. Another barge-in (including one
-	// during synthesis) may cancel this turn before its first frame.
+	parts := d.unheardCoverage()
+	details := len(parts)
+	if d.total.pending {
+		parts = append(parts, "这份方案的总保费是"+d.total.amount+"元。")
+	}
+	// Keep ownership through synthesis. A barge-in before the first frame
+	// can cancel this turn without producing a playback receipt.
 	turn := e.tracker.Begin("", false)
 	turn.Scripted, turn.QuoteResult = true, true
-	turn.Readout = "这份方案的总保费是" + d.total.amount + "元。"
+	turn.Readout = strings.Join(parts, "")
 	turn.quoteDelivery, turn.quoteDeliveryEpoch = d, d.epoch
 	d.total.owner = turn.ID
 	e.specTurn = nil
 	e.commitTurn(turn)
-	e.log.Info("tools: resuming interrupted quote total", "task", d.task.ID, "turn", turn.ID)
+	if details > 0 {
+		e.log.Info("tools: resuming interrupted quote coverage", "task", d.task.ID, "turn", turn.ID, "points", details)
+	}
+	if d.total.pending {
+		e.log.Info("tools: resuming interrupted quote total", "task", d.task.ID, "turn", turn.ID)
+	}
 	turn.AppendResponse(turn.Readout)
-	pipe := e.newSpeechPipe(turn, true)
-	pipe.PushFixed(turn.Readout, true)
+	pipe := e.newSpeechPipe(turn, false)
+	for i, part := range parts {
+		// One playback span per point. A second cut retires only finished
+		// clauses, and only the amount carries the price-readout timestamp.
+		pipe.PushFixed(part, i == details)
+	}
 	pipe.Close()
 }

@@ -118,6 +118,16 @@ def quote_playback(call, timeline, turn, total, *, resumed):
     return segments[0]["at_s"] if segments else None, truncated, times
 
 
+def confirms_total(event):
+    if event.get("reason") != "total_played":
+        return False
+    # Coverage can still be outstanding after the entire price was heard.
+    if event.get("status") == "complete":
+        return True
+    remaining = str(event.get("coverage_remaining", ""))
+    return event.get("status") == "interrupted" and re.fullmatch(r"[1-9][0-9]*", remaining) is not None
+
+
 def quote_summary(call, timeline):
     tasks = [e for e in call.get("quotation") or [] if e.get("tool") == "quote_total"]
     requests = [e for e in tasks if e["kind"] == "asked"]
@@ -137,7 +147,7 @@ def quote_summary(call, timeline):
                   and e["msg"] == "speak: turn truncated"), default=None)
     confirmations = {e["turn"]: e["at_s"] for e in timeline
                      if cut_at is not None and e["msg"] == QUOTE_PROGRESS and e.get("task") == task
-                     and e.get("status") == "complete" and e.get("reason") == "total_played"
+                     and confirms_total(e)
                      and e.get("turn") and e["turn"] != turn and e["turn"] not in resumes}
     inline = []
     callback, truncated, amounts = None, False, []
@@ -221,7 +231,8 @@ def score(folder):
         t = dt.datetime.fromisoformat(event.get("play_at", event["time"]))
         timeline.append(dict(at_s=round((t-zero).total_seconds(), 3),
                              **{k: event[k] for k in ("msg", "turn", "source", "depth", "task", "text",
-                                                      "waited_for_gap_ms", "status", "reason") if k in event}))
+                                                      "waited_for_gap_ms", "status", "reason",
+                                                      "coverage_remaining") if k in event}))
         if key == "turn: obligation resuming":
             resumed[event["turn"]] = event["source"]
         if key == "speak: turn truncated":

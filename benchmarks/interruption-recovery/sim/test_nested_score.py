@@ -29,9 +29,9 @@ class QuoteTimingTest(unittest.TestCase):
     def finish(self, seconds, turn):
         self.events.append(dict(turn=turn, at_s=seconds, msg="speak: turn complete"))
 
-    def progress(self, seconds, turn, task="t1", status="complete", reason="total_played"):
+    def progress(self, seconds, turn, task="t1", status="complete", reason="total_played", **fields):
         self.events.append(dict(turn=turn, at_s=seconds, task=task, status=status, reason=reason,
-                                msg="quote: delivery progress"))
+                                msg="quote: delivery progress", **fields))
 
     def test_split_amount_and_intro_are_separate(self):
         self.hear(11, "一共一万零")
@@ -112,6 +112,34 @@ class QuoteTimingTest(unittest.TestCase):
         self.assertEqual(q["amount_status"], "unverified_cut")
         self.assertEqual(q["amount_playbacks"], 0)
         self.assertEqual(q["inline_turns"], [])
+
+    def test_inline_price_can_finish_before_coverage(self):
+        self.cut(10)
+        self.hear(11, "交强险已经包含了。总价是10541元。", "b")
+        self.finish(14, "b")
+        self.progress(14, "b", status="interrupted", coverage_remaining="3")
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["inline_turns"], ["b"])
+        self.assertEqual(q["resume_turns"], [])
+        self.assertEqual(q["amount_playbacks"], 1)
+        self.assertEqual(q["amount_segment_s"], 11)
+
+    def test_interrupted_progress_still_requires_price_proof_and_remaining_coverage(self):
+        self.cut(10)
+        self.hear(11, "总价是10541元。", "b")
+        self.finish(13, "b")
+        for count in (0, "0", "-3", "invalid", True):
+            self.progress(13, "b", status="interrupted", coverage_remaining=count)
+        self.progress(13, "b", status="interrupted", reason="total_interrupted", coverage_remaining=3)
+        self.hear(14, "总价是10542元。", "c")
+        self.finish(16, "c")
+        self.progress(16, "c", status="interrupted", coverage_remaining=3)
+        self.hear(17, "总价是10541元。", "d")
+        self.progress(18, "d", status="interrupted", coverage_remaining=3)
+        q = quote_summary(self.call, self.events)
+        self.assertEqual(q["inline_turns"], [])
+        self.assertEqual(q["amount_status"], "unverified_cut")
+        self.assertEqual(q["amount_playbacks"], 0)
 
     def test_recut_waits_for_new_playback_proof(self):
         self.cut(10)

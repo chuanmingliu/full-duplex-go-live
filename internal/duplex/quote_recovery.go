@@ -15,13 +15,16 @@ import (
 // quoteDelivery lives on the engine loop, independently of trimmed history.
 // Its task retains the authoritative prices and their input snapshot.
 type quoteDelivery struct {
-	task          *tools.Task
-	initialTurn   string
-	status        string
-	sections      []quoteSection
-	total         quoteTotalPlayback
-	interruptions int
-	epoch         int
+	task              *tools.Task
+	initialTurn       string
+	status            string
+	sections          []quoteSection
+	total             quoteTotalPlayback
+	coverageRequested bool
+	priceOnly         bool
+	coverage          []coveragePoint
+	interruptions     int
+	epoch             int
 }
 
 type quoteSection struct {
@@ -69,6 +72,10 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 		// on ownership, then let a natural completion or verified amount retire it.
 		if amount := recoverableQuoteTotal(task); amount != "" {
 			delivery.total = quoteTotalPlayback{amount: amount, owner: turn.ID, pending: true}
+			delivery.coverageRequested, delivery.priceOnly = e.quoteCoverageScope(turn)
+			if delivery.coverageRequested {
+				delivery.coverage = coverageSummary(quotedLines(delivery), nil)
+			}
 		}
 	}
 	for i, text := range quoteSections(turn.Readout) {
@@ -143,7 +150,9 @@ func (e *Engine) quoteRecoveryPrompt(turn *Turn) string {
 	if e.tools.lastResult != d.task {
 		facts = "\n本次报价的权威工具结果：" + lastResultLine(d.task)
 	}
-	if d.total.pending && d.status == "interrupted" {
+	if d.coverageRemaining() > 0 && d.status == "interrupted" {
+		facts += "\n保障范围还没讲完。先简短回答客户当前的问题，系统随后会接着说明未讲完的保障并补上未播的总价。除非客户直接问金额或保障范围，本轮不要重复播报。客户要求暂停、取消或修改时仍须调用相应工具。"
+	} else if d.total.pending && d.status == "interrupted" {
 		facts += "\n总保费还没播完。先回答客户眼前的问题，系统会在答完后接着报总价，除非客户直接问金额，否则不用你重复报。客户要求暂停、取消或修改时仍须调用相应工具。"
 	}
 	return "【报价讲解进度】" + string(state) + facts + `
@@ -350,5 +359,5 @@ func (e *Engine) traceQuoteDelivery(d *quoteDelivery, turn, reason string) {
 	}
 	e.log.Info("quote: delivery progress", "task", d.task.ID, "turn", turn,
 		"status", d.status, "reason", reason, "memory_version", d.task.Request.MemoryVersion,
-		"completed", fmt.Sprint(completed), "remaining", fmt.Sprint(remaining), "interruptions", d.interruptions)
+		"completed", fmt.Sprint(completed), "remaining", fmt.Sprint(remaining), "interruptions", d.interruptions, "coverage_remaining", d.coverageRemaining())
 }
