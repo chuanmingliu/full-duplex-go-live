@@ -420,3 +420,65 @@ func TestQuoteWaitDoesNotSwallowChanges(t *testing.T) {
 		}
 	}
 }
+
+func TestReadyQuoteAfterRepeatWindow(t *testing.T) {
+	e, task, _, followup := coalescedQuote(t)
+	e.tools.pool = tools.NewPool(handoffBlockedExecutor{}, 2)
+	followup.Transcript = "好的，那我问的是价格。"
+	r := e.tools.recent[task.Tool.Name]
+	r.at = time.Now().Add(-repeatWindow - time.Second)
+	e.tools.recent[task.Tool.Name] = r
+	e.onTaskDone(task)
+	if e.pendingQuoteID() != task.ID {
+		t.Fatal("fixture needs a result held for the caller")
+	}
+	call := provider.ToolCall{ID: "repeat", Name: task.Tool.Name, Arguments: "{}"}
+	_, id, state := e.submitTask(backendJob{turn: followup}, call, task.Tool)
+	if id != "" || state == nil || state.task != task || len(state.origins) != 1 {
+		t.Fatalf("started %q instead of attaching the caller to the queued result", id)
+	}
+	followup.MarkFirstAudioOut()
+	followup.markCompletedNaturally()
+	delete(e.tools.ackPending, task.ID)
+	e.maybeDeliver()
+	if e.tools.delivered != 1 || len(e.tools.deliveries) != 0 || e.tracker.Current().Readout == "" {
+		t.Fatal("did not deliver the queued result exactly once")
+	}
+}
+
+func TestExpiredQuoteRequiresSameUndeliveredResult(t *testing.T) {
+	for _, change := range []string{"delivered", "cancelled", "superseded", "failed", "no quote", "plan", "memory", "arguments"} {
+		t.Run(change, func(t *testing.T) {
+			e, task, _, turn := coalescedQuote(t)
+			e.tools.pool = tools.NewPool(handoffBlockedExecutor{}, 2)
+			turn.Transcript = "好的，那我问的是价格。"
+			r := e.tools.recent[task.Tool.Name]
+			r.at = time.Now().Add(-repeatWindow - time.Second)
+			e.onTaskDone(task)
+			call := provider.ToolCall{ID: "repeat", Name: task.Tool.Name, Arguments: "{}"}
+			switch change {
+			case "delivered":
+				e.tools.deliveries = nil
+			case "cancelled":
+				task.Cancel()
+			case "superseded":
+				e.tools.quoteTaskID = "other"
+			case "failed":
+				task.Result.Err = errors.New("quote failed")
+			case "no quote":
+				task.Result.Output = []byte(`{"status":"need"}`)
+			case "plan":
+				task.Request.QuotePlanVersion++
+			case "memory":
+				r.ver++
+			case "arguments":
+				r.args = `{"config":{"三者险":"400万"}}`
+			}
+			e.tools.recent[task.Tool.Name] = r
+			_, id, state := e.submitTask(backendJob{turn: turn}, call, task.Tool)
+			if state != nil || id == "" {
+				t.Fatal("reused an ineligible result")
+			}
+		})
+	}
+}

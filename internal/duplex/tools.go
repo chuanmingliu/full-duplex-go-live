@@ -914,7 +914,9 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		return fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error()), "", nil
 	}
 	snap, ver := e.memorySnapshot()
-	if r, ok := ts.recent[t.Name]; ok && r.ver == ver && r.args == c.Arguments && (t.Name != "quote_total" || !e.confirmsQuoteRevisions() || ts.quoteTaskRevision == ts.quoteRevisionSerial) && time.Since(r.at) < repeatWindow {
+	if r, ok := ts.recent[t.Name]; ok && r.ver == ver && r.args == c.Arguments &&
+		(t.Name != "quote_total" || !e.confirmsQuoteRevisions() || ts.quoteTaskRevision == ts.quoteRevisionSerial) &&
+		(time.Since(r.at) < repeatWindow || (t.Name == "quote_total" && e.hasQueuedQuoteResult(r.id))) {
 		coalesced := e.noteCoalescedTask(r.id, job.turn)
 		e.log.Info("tools: a repeated call was folded into the previous one", "tool", t.Name, "task", r.id, "memory_version", ver)
 		return fmt.Sprintf(`{"status":"running","task_id":%q,"note":"同一请求已在处理中，结果出来后会自动通知你；不要重复调用"}`, r.id), "", coalesced
@@ -993,6 +995,25 @@ type recentCall struct {
 	ver  int
 	args string
 	at   time.Time
+}
+
+// A quote can finish while the caller is asking for its price again. The
+// repeat window runs from submission, so it can expire before the caller
+// releases the floor. Keep the identical successful result until delivery.
+// Running tasks, changes and already spoken quotes retain the usual timeout.
+func (e *Engine) hasQueuedQuoteResult(id string) bool {
+	ts := e.tools
+	if id == "" || ts.quoteRevision != nil || (ts.quoteTaskID != "" && ts.quoteTaskID != id) {
+		return false
+	}
+	for _, d := range ts.deliveries {
+		task := d.task
+		if task != nil && task.ID == id && task.Tool.Name == "quote_total" {
+			return !task.Cancelled() && task.Result.Err == nil && tools.ResultStatus(task.Result.Output) == "quote" &&
+				task.Request.QuotePlanVersion == e.quotePlanVersion(task.Tool.Name) && task.Request.QuoteBaseDefault == ts.quoteBaseDefault
+		}
+	}
+	return false
 }
 
 // repeatWindow is how long a repeated call of the same tool on the same
