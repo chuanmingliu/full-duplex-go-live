@@ -70,6 +70,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 		turn.interruption = cp
 	}
 	if tier == "" {
+		e.log.Info("quote: routing first saved plan request", "turn", turn.ID)
 		e.consumePriceInvitation(turn)
 		cp = turn.interruption
 	}

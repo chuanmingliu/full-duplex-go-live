@@ -8,13 +8,17 @@ import (
 	"github.com/chuanmingliu/golive/internal/tools"
 )
 
+// An acknowledgment can arrive alone or prefix the corrected request.
+// Match the same short phrases in both places and at an interrupted invitation.
+const priceAcknowledgment = `(?:嗯|哦|好(?:的)?|我?(?:知道|明白|懂)了?)[啊呀啦哦]?`
+
 // Accept complete, final price requests only. A repair such as “我说多少钱”
 // can follow a misheard duration. Never turn “多少天” itself into a quote.
-var initialPriceRequest = regexp.MustCompile(`^(?:嗯|哦|那|好|好的|我知道了?|请问(?:一下)?)*(?:我(?:是)?(?:说|问)(?:的)?(?:是)?|我想问(?:一下)?|你|您)?(?:默认(?:方案)?|车险|保险)?(?:一年|一共|总共)?(?:(?:的)?(?:报价|总价|总保费|保费|价格)(?:是)?多少(?:钱)?|(?:要|是)?多少钱)[呀呢啊嘛]?$`)
+var initialPriceRequest = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|那|请问(?:一下)?)*(?:我(?:是)?(?:说|问)(?:的)?(?:是)?|我想问(?:一下)?|你|您)?(?:默认(?:方案)?|车险|保险)?(?:一年|一共|总共)?(?:(?:的)?(?:报价|总价|总保费|保费|价格)(?:是)?多少(?:钱)?|(?:要|是)?多少钱)[呀呢啊嘛]?$`)
 
 // A short price question after a specific item, change, or unrelated topic
 // needs contextual interpretation. Limit the shortcut to the opening exchange.
-var initialQuoteContext = regexp.MustCompile(`^(?:喂|嗯|哦|好|好的|你好|您好|你是(?:谁|哪位)?|你说|知道了|我知道了?|是?保?(?:多少天|多久)|默认方案|车险|保险)*$`)
+var initialQuoteContext = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|喂|你好|您好|你是(?:谁|哪位)?|你说|是?保?(?:多少天|多久)|默认方案|车险|保险)*$`)
 
 func (e *Engine) canQuoteDefault(text string) bool {
 	if !initialPriceRequest.MatchString(NormalizePhrase(text)) {
@@ -63,7 +67,7 @@ func (e *Engine) canQuoteDefault(text string) bool {
 // A price question answers a generic "anything else?" cut off mid-sentence.
 // Only retire that invitation, never another answer or an existing retry.
 var quoteInvitation = regexp.MustCompile(`^(?:嗯|好|好的|那)*(?:您|你)?(?:还)?(?:有(?:什么|哪儿|哪些|哪里|哪方面)(?:其他|别的)?想(?:了解|问|知道)的?|想(?:了解|问)(?:什么|哪些|哪方面)|有(?:什么|别的|其他)问题)(?:吗|呢)?$`)
-var quoteAcknowledged = regexp.MustCompile(`^(?:嗯|好|好的|我?知道了?|我?明白了?|我?懂了?)+$`)
+var quoteAcknowledged = regexp.MustCompile(`^(?:` + priceAcknowledgment + `)+$`)
 
 func (e *Engine) consumePriceInvitation(turn *Turn) {
 	cp := turn.interruption

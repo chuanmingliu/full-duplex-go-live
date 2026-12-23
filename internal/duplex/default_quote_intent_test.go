@@ -108,6 +108,10 @@ func TestDefaultQuoteIntentSplitASR(t *testing.T) {
 	if !e.canQuoteDefault("我说多少钱？") {
 		t.Error("missed the caller's split repair")
 	}
+	e.history[2].Content = "我知道啊。"
+	if !e.canQuoteDefault("我说多少钱？") || !e.canQuoteDefault("我知道啊，我说多少钱？") {
+		t.Error("sentence-final particle defeated saved pricing")
+	}
 	e.lastCommitted = &Turn{ID: "prior", Transcript: "三者险"}
 	if e.canQuoteDefault("多少钱？") {
 		t.Error("treated an unrecorded item and a trailing amount question as a plan price")
@@ -122,7 +126,7 @@ func TestDefaultPriceAnswersInterruptedInvitation(t *testing.T) {
 	e.post(func() {
 		e.tools.quoteBrief = &tools.QuoteBrief{Plan: "saved", Default: map[string]any{"车损险": true}}
 		e.history = []provider.Message{{Role: provider.RoleUser, Content: "车险是保多少天？"}, {Role: provider.RoleAssistant, Content: "一年。"}, {Role: provider.RoleUser, Content: "我知道。"}, {Role: provider.RoleAssistant, Content: "您"}}
-		e.pendingInterruption = &live.InterruptionContext{ItemID: "invite", Request: "我知道。", Segment: "您还有哪儿想了解的？"}
+		e.pendingInterruption = &live.InterruptionContext{ItemID: "invite", Request: "我知道啊。", Segment: "您还有哪儿想了解的？"}
 		if !e.handleExplicitQuote("我说多少钱？") || e.pendingQuoteID() == "" {
 			t.Error("did not price the saved plan")
 			return
