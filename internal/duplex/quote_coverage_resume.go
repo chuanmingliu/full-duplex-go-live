@@ -15,6 +15,10 @@ import (
 type coveragePoint struct {
 	text    string
 	heardBy string
+	// Keep the original until a follow-up has finished playing. A late cut
+	// can replace its provisional receipt with a shorter completed prefix.
+	partialBy string
+	remainder string
 }
 
 var (
@@ -56,10 +60,17 @@ func (d *quoteDelivery) unheardCoverage() []string {
 	var parts []string
 	for _, p := range d.coverage {
 		if p.heardBy == "" {
-			parts = append(parts, p.text)
+			parts = append(parts, p.resumeText())
 		}
 	}
 	return parts
+}
+
+func (p coveragePoint) resumeText() string {
+	if p.remainder != "" {
+		return p.remainder
+	}
+	return p.text
 }
 
 func (d *quoteDelivery) noteCoveragePlayed(id, text string, truncated bool) bool {
@@ -73,12 +84,27 @@ func (d *quoteDelivery) noteCoveragePlayed(id, text string, truncated bool) bool
 		if point.heardBy != "" && point.heardBy != id {
 			continue
 		}
-		if strings.Contains(played, quotePlaybackText(point.text)) {
+		if truncated && point.partialBy == id {
+			point.remainder, point.partialBy = "", ""
+			changed = true
+		}
+		if strings.Contains(played, quotePlaybackText(point.resumeText())) {
 			point.heardBy = id
 			changed = true
-		} else if truncated && point.heardBy == id {
+			continue
+		}
+		if truncated && point.heardBy == id {
 			point.heardBy = ""
 			changed = true
+		}
+		if d.coverageRequested && id != d.total.owner && d.total.amount != "" {
+			if tail, ok := remainingList(point.resumeText(), text); ok {
+				point.partialBy, point.remainder = id, tail
+				if tail == "" {
+					point.heardBy = id
+				}
+				changed = true
+			}
 		}
 	}
 	return changed

@@ -460,7 +460,7 @@ func (e *Engine) snapshotMessages(turn *Turn, front bool) []provider.Message {
 	// history otherwise teach the model to repeat the same prefix.
 	if !front && e.quoteConversation() && turn != nil && turn.Transcript != "" && len(msgs) > 0 && msgs[len(msgs)-1].Role == provider.RoleUser {
 		note := quoteReplyNote(msgs)
-		if turn.separateRecovery {
+		if turn.separateRecovery || e.currentQuoteDelivery().automaticContinuation() {
 			note = strings.Replace(note, "有未完的解释就接着补完。", "", 1)
 		}
 		if e.waitingQuoteID(turn) != "" {

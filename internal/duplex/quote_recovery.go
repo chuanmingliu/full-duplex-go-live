@@ -162,10 +162,11 @@ func (e *Engine) quoteRecoveryPrompt(turn *Turn) string {
 	if d.coverageRequested && turn != nil && turn.ID == d.initialTurn && d.status == "pending" {
 		facts += "\n按客户指定的开场语报结果，先说明本次实际选择的保障范围，再报合计。用简短完整的分句说明各项保障，再给一次总价。"
 	}
-	if d.coverageRemaining() > 0 && d.status == "interrupted" {
-		facts += "\n保障范围还没讲完。先简短回答客户当前的问题，系统随后会接着说明未讲完的保障并补上未播的总价。除非客户直接问金额或保障范围，本轮不要重复播报。客户要求暂停、取消或修改时仍须调用相应工具。"
-	} else if d.total.pending && d.status == "interrupted" {
-		facts += "\n总保费还没播完。先回答客户眼前的问题，系统会在答完后接着报总价，除非客户直接问金额，否则不用你重复报。客户要求暂停、取消或修改时仍须调用相应工具。"
+	// In a free-form callback the player owns the unfinished list and
+	// amount. Section-mode prompts below would also ask the model to resume.
+	if d.automaticContinuation() {
+		return "【报价讲解进度】" + string(state) + facts +
+			"\n仅简短回答当前问题，回答完立即收住。系统会自动补完未播的保障和总价。除非客户直接问到，不要列险种、保额、保费或自行接回报价。客户明确要求继续、暂停、取消或缩小范围时调用 quote_delivery 保存选择，修改方案调用 quote_total。" + e.quoteRevisionRecoveryNote(turn)
 	}
 	return "【报价讲解进度】" + string(state) + facts + `
 进度依据服务端播放估计。报价事实以工作记忆中的工具结果为准。先回答客户当前问题。
@@ -372,4 +373,8 @@ func (e *Engine) traceQuoteDelivery(d *quoteDelivery, turn, reason string) {
 	e.log.Info("quote: delivery progress", "task", d.task.ID, "turn", turn,
 		"status", d.status, "reason", reason, "memory_version", d.task.Request.MemoryVersion,
 		"completed", fmt.Sprint(completed), "remaining", fmt.Sprint(remaining), "interruptions", d.interruptions, "coverage_remaining", d.coverageRemaining())
+}
+
+func (d *quoteDelivery) automaticContinuation() bool {
+	return d != nil && d.total.amount != "" && d.status == "interrupted" && (d.total.pending || d.coverageRemaining() > 0)
 }

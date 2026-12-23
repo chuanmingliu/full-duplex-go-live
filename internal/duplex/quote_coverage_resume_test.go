@@ -209,3 +209,60 @@ func TestQuoteCoverageLatestScopeWins(t *testing.T) {
 		t.Fatal("ignored latest price-only request")
 	}
 }
+
+// A conversational answer can also supply several items with prices in
+// between. Keep the rest without re-reading the entire original list.
+func TestQuoteCoveragePartialInlineList(t *testing.T) {
+	e, cb := freeQuote(t)
+	d := cb.quoteDelivery
+	d.coverageRequested = true
+	d.task.Result.Output = []byte(`{"status":"quote","total":4543,"lines":[{"coverage":"三者险","choice":"300万"},{"coverage":"车损险","choice":"70万"},{"coverage":"司机责任险","choice":"2万"},{"coverage":"乘客责任险","choice":"2万"},{"coverage":"交强险","choice":"投保"},{"coverage":"车船税","choice":"是"}]}`)
+	cb.streamingDraft = "算好了。这次方案是三者险300万、车损险70万、司机责任险2万、乘客责任险2万，交强险和车船税也都包含在内。"
+	e.noteQuotePlayback(cb, PlaybackReport{completedText: "算好了。"}, true)
+	q := &Turn{ID: "q", Transcript: "免赔额是什么意思？"}
+	note := e.quoteRecoveryPrompt(q)
+	if strings.Contains(note, "自然接回") || !strings.Contains(note, "quote_delivery") {
+		t.Error("conflicting resume instructions or missing controls")
+	}
+	e.noteQuotePlayback(q, PlaybackReport{SpokenText: "免赔额是自付部分。车损险70万保费3000元，司机责任险2万保费16元，乘客责任险2万保费64元，交强险950元，车船税420元，总价4543元。"}, false)
+	if got := strings.Join(d.unheardCoverage(), ""); got != "这份方案包括三者险300万。" || d.total.pending {
+		t.Fatalf("replaying inline answer: %q pending=%v", got, d.total.pending)
+	}
+}
+
+func TestQuoteCoverageBareNameDoesNotRetireLimitOrExplanation(t *testing.T) {
+	e, cb := freeQuote(t)
+	d := cb.quoteDelivery
+	d.coverageRequested = true
+	cb.streamingDraft = "划痕险保障车漆划伤；玻璃险保障玻璃破损。"
+	e.noteQuotePlayback(cb, PlaybackReport{}, true)
+	q := &Turn{ID: "q", Transcript: "多少钱？"}
+	e.quoteRecoveryPrompt(q)
+	e.noteQuotePlayback(q, PlaybackReport{SpokenText: "划痕险100元，玻璃险200元，总价4543元。"}, false)
+	if d.coverageRemaining() != 2 {
+		t.Fatalf("lost explanations: %+v", d.coverage)
+	}
+}
+
+func TestQuoteCoverageInlineListLateCut(t *testing.T) {
+	e, cb := freeQuote(t)
+	d := cb.quoteDelivery
+	d.coverageRequested = true
+	cb.streamingDraft = "这份方案包括车损险70万、乘客责任险2万。"
+	e.noteQuotePlayback(cb, PlaybackReport{}, true)
+	q := &Turn{ID: "q", Transcript: "具体保额呢？"}
+	e.quoteRecoveryPrompt(q)
+	e.noteQuotePlayback(q, PlaybackReport{SpokenText: "车损险70万，乘客责任险2万。"}, false)
+	if d.coverageRemaining() != 0 {
+		t.Fatal("missed a complete list")
+	}
+	e.noteQuotePlayback(q, PlaybackReport{completedText: "车损险70万。"}, true)
+	if got := strings.Join(d.unheardCoverage(), ""); got != "这份方案包括乘客责任险2万。" {
+		t.Fatalf("late cut: %q", got)
+	}
+	for _, reply := range []string{"不是车损险70万。", "车损险7万。", "车损险保费2000元。", "如果车损险70万呢？"} {
+		if _, ok := remainingList(cb.streamingDraft, reply); ok {
+			t.Errorf("retired selection for %q", reply)
+		}
+	}
+}
