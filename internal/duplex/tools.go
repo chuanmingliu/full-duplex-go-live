@@ -1039,7 +1039,7 @@ func (e *Engine) maybeDeliver() {
 		return
 	}
 	ts := e.tools
-	if ts == nil || len(ts.deliveries) == 0 || e.muted || e.hangingUp() || e.ctx.Err() != nil {
+	if ts == nil || len(ts.deliveries) == 0 || e.muted || e.hangingUp() || e.ctx.Err() != nil || e.closeReceiptPending() {
 		return
 	}
 	// Leave continuations in order until the caller releases the floor.
@@ -1130,7 +1130,8 @@ func (e *Engine) maybeDeliver() {
 	}
 	turn := e.tracker.Begin("", false)
 	turn.originRequest = delivery.origin.request
-	turn.Opening, turn.Readout = opening, readout
+	turn.Opening = opening
+	turn.setQuoteReadout(task, readout)
 	turn.QuoteResult = task.Result.Err == nil && tools.ResultStatus(task.Result.Output) == "quote"
 	if turn.QuoteResult && task.Tool.Name == "quote_total" && current {
 		ts.quotedSelection = true
@@ -1183,6 +1184,17 @@ func (e *Engine) closeTools() {
 	if ts == nil {
 		return
 	}
+	e.dropPendingTools()
+	if ts.calls > 0 || ts.memory != nil && !ts.memory.Empty() {
+		_, ver := e.memorySnapshot()
+		e.log.Info("tools: this call", "calls", ts.calls, "async", ts.async, "delivered", ts.delivered,
+			"superseded", ts.superseded, "dropped_at_close", ts.dropped, "memory_version", ver)
+	}
+}
+
+// dropPendingTools retires the current batch without disabling future submissions.
+func (e *Engine) dropPendingTools() {
+	ts := e.tools
 	for _, t := range ts.tasks {
 		t.Cancel()
 		ts.dropped++
@@ -1196,11 +1208,6 @@ func (e *Engine) closeTools() {
 	clear(ts.ackGraceStarted)
 	ts.handoff = nil
 	ts.deliveries = nil
-	if ts.calls > 0 || ts.memory != nil && !ts.memory.Empty() {
-		_, ver := e.memorySnapshot()
-		e.log.Info("tools: this call", "calls", ts.calls, "async", ts.async, "delivered", ts.delivered,
-			"superseded", ts.superseded, "dropped_at_close", ts.dropped, "memory_version", ver)
-	}
 }
 
 // patchKeys names the top-level keys of a memory patch: what the model

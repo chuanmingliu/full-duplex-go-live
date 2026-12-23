@@ -22,6 +22,7 @@ type quoteDelivery struct {
 	total             quoteTotalPlayback
 	coverageRequested bool
 	revisedBreakdown  bool
+	groupedDefault    bool
 	priceOnly         bool
 	coverage          []coveragePoint
 	interruptions     int
@@ -66,7 +67,7 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 		previous.status = "superseded"
 		e.traceQuoteDelivery(previous, turn.ID, "replacement")
 	}
-	delivery := &quoteDelivery{task: task, initialTurn: turn.ID, status: "queued"}
+	delivery := &quoteDelivery{task: task, initialTurn: turn.ID, status: "queued", groupedDefault: len(turn.readoutGroups) > 0}
 	if turn.Readout == "" {
 		delivery.status = "pending"
 		// A barge-in during synthesis produces no truncation receipt. Arm

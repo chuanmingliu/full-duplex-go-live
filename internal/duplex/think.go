@@ -636,7 +636,13 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		turn.AppendResponse(turn.Opening)
 	}
 	if turn.Readout != "" {
-		pipe.PushFixed(turn.Readout, true)
+		if len(turn.readoutGroups) == 0 {
+			pipe.PushFixed(turn.Readout, true)
+		} else {
+			for _, group := range turn.readoutGroups {
+				pipe.PushFixed(group, true)
+			}
+		}
 		full.WriteString(turn.Readout)
 		turn.AppendResponse(turn.Readout)
 	}
@@ -1334,7 +1340,8 @@ func (e *Engine) wake() {
 // and a free floor: a function result to read back, then something an
 // application asked to have said.
 func (e *Engine) drainDeferred() {
-	if e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
+	// Let an accepted farewell retire stale work before taking the floor.
+	if e.closeReceiptPending() || e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
 		return
 	}
 	if e.drainOpeningInput() {

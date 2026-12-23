@@ -40,7 +40,16 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 		return false
 	}
 	tier, question := quoteAndQuestion(text)
-	if tier == "" || !slices.Contains(e.liabilityOptions(), tier) {
+	var args string
+	switch {
+	case tier != "" && slices.Contains(e.liabilityOptions(), tier):
+		raw, _ := json.Marshal(map[string]any{"config": map[string]string{"三者险": tier}})
+		args = string(raw)
+	case e.canQuoteDefault(text):
+		// The CRM resolves the current saved plan. No client-side selection
+		// or hard-coded limit should override a prefetched quotation.
+		args = "{}"
+	default:
 		// ASR can finalize the pricing clause and the question separately.
 		// Bind the saved playback boundary to the next user turn. The ordinary
 		// recovery prompt lets that caller change the subject or stop.
@@ -60,6 +69,10 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if cp != nil {
 		turn.interruption = cp
 	}
+	if tier == "" {
+		e.consumePriceInvitation(turn)
+		cp = turn.interruption
+	}
 	turn.MarkTranscriptFinal()
 	turn.MarkSpeechEnd(e.speechEndAt, e.speechEndMS, e.speechEndSilenceMS)
 	e.commitTurn(turn)
@@ -72,9 +85,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	} else if !turn.separateRecovery {
 		e.quoteFollowup = cp
 	}
-	args := map[string]any{"config": map[string]string{"三者险": tier}}
-	raw, _ := json.Marshal(args)
-	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: string(raw)}
+	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: args}
 	e.onServerCalls(backendJob{turn: turn, delegationID: delegationIDOf(turn)}, []provider.ToolCall{call})
 	return true
 }

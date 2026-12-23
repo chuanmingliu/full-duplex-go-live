@@ -122,7 +122,8 @@ type Turn struct {
 	Opening          string
 	// Readout is a deterministic tool-result prefix, separate from its
 	// optional posthook so only the figures establish readout output.
-	Readout string
+	Readout       string
+	readoutGroups []string // Exact phrase boundaries for the default quote.
 	// quoteDelivery binds playback accounting to the result seen by this turn.
 	quoteDelivery      *quoteDelivery
 	quoteDeliveryEpoch int

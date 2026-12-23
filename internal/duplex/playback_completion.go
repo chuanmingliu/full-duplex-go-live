@@ -95,6 +95,7 @@ func (e *Engine) completePlayback(receipt *playbackCompletion, closing bool) {
 		e.noteAssistantQuiet()
 	}
 	if !receipt.truncated && e.tracker.IsCurrent(turn) {
+		e.retireAfterClose(turn, r.SpokenText)
 		e.checkAssistantHangupRules(r.SpokenText)
 	}
 }

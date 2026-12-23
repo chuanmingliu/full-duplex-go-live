@@ -33,7 +33,15 @@ func (e *Engine) revisionNeedsBreakdown(pending *pendingQuoteRevision, turn *Tur
 		return false
 	}
 	for _, section := range d.sections {
-		if !section.Selected || section.Complete || !strings.Contains(section.Text, "险") {
+		if !section.Selected || section.Complete {
+			continue
+		}
+		// The prepared total is section one. Later groups can be fees or
+		// taxes without any insurance keyword.
+		if d.groupedDefault && section.ID > 1 {
+			return true
+		}
+		if !strings.Contains(section.Text, "险") {
 			continue
 		}
 		if coverageExplanation.MatchString(section.Text) || strings.Count(section.Text, "险") > 1 ||
