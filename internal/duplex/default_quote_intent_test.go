@@ -177,3 +177,28 @@ func TestAcceptedDurationBeforePrice(t *testing.T) {
 		}
 	}
 }
+
+func TestPriceRequestFulfillsOfferOnly(t *testing.T) {
+	for _, tc := range []struct {
+		request, segment, draft string
+		fulfilled               bool
+	}{
+		{"我知道。", "好嘞，那咱们看下报价，", "", true},
+		{"我明白了。", "好，我帮您算一下", "保费。", true},
+		{"嗯。", "那我们看看价格吧。", "", true},
+		{"好。", "我给您算个报价。", "", true},
+		{"我知道。", "那咱们看下报价，", "车损险是保自己车的。", false},
+		{"我知道。", "那咱们看下报价里的保额。", "", false},
+		{"我知道。", "我给您算一下三者险的保费。", "", false},
+		{"我知道。", "先不算保费。", "", false},
+		{"说说保额。", "我帮您算一下保费。", "", false},
+	} {
+		cp := &live.InterruptionContext{Request: tc.request, Segment: tc.segment, Draft: tc.draft}
+		e := &Engine{pendingInterruption: cp}
+		next := &Turn{interruption: cp}
+		e.consumePriceInvitation(next)
+		if (next.interruption == nil) != tc.fulfilled || next.interruption != e.pendingInterruption {
+			t.Errorf("request %q, offer %q, draft %q: fulfilled=%v, want %v", tc.request, tc.segment, tc.draft, next.interruption == nil, tc.fulfilled)
+		}
+	}
+}

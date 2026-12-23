@@ -65,15 +65,20 @@ func (e *Engine) canQuoteDefault(text string) bool {
 	return false
 }
 
-// A price question answers a generic "anything else?" cut off mid-sentence.
-// Only retire that invitation, never another answer or an existing retry.
+// A first price request answers an invitation and fulfills an offer to
+// calculate the price. Replaying either can produce a second request to wait.
+// Require a pure acknowledgment and match the whole remaining response.
 var quoteInvitation = regexp.MustCompile(`^(?:嗯|好|好的|那)*(?:您|你)?(?:还)?(?:有(?:什么|哪儿|哪些|哪里|哪方面)(?:其他|别的)?想(?:了解|问|知道)的?|想(?:了解|问)(?:什么|哪些|哪方面)|有(?:什么|别的|其他)问题)(?:吗|呢)?$`)
+var quoteOffer = regexp.MustCompile(`^(?:嗯|好(?:的|嘞)?|行|那)*(?:咱们|我们|我)?(?:这就|先)?(?:(?:给|帮)[您你])?(?:看看|(?:看|算|查|核算)(?:一下|下|个)?)(?:这份|这个)?(?:报价|保费|价格|总价)(?:吧|啊|哈)?$`)
 var quoteAcknowledged = regexp.MustCompile(`^(?:` + priceAcknowledgment + `)+$`)
 
 func (e *Engine) consumePriceInvitation(turn *Turn) {
 	cp := turn.interruption
-	if cp == nil || !quoteAcknowledged.MatchString(NormalizePhrase(cp.Request)) ||
-		!quoteInvitation.MatchString(NormalizePhrase(cp.Segment+cp.Draft)) || e.obligations.ownsRetry(cp) {
+	if cp == nil || !quoteAcknowledged.MatchString(NormalizePhrase(cp.Request)) || e.obligations.ownsRetry(cp) {
+		return
+	}
+	remaining := NormalizePhrase(cp.Segment + cp.Draft)
+	if !quoteInvitation.MatchString(remaining) && !quoteOffer.MatchString(remaining) {
 		return
 	}
 	if e.pendingInterruption == cp {
