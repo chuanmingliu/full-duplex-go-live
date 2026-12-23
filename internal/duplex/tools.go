@@ -125,6 +125,7 @@ type toolState struct {
 	lastResultHeard    string
 	lastResultComplete bool
 	quoteDelivery      *quoteDelivery
+	readoutScope       quoteScopeRequestState
 	// stats
 	calls, async, delivered, dropped, superseded int
 }

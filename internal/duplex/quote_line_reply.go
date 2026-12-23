@@ -61,6 +61,9 @@ func linePriceReply(raw []byte, input string) string {
 }
 
 func (e *Engine) directQuoteReply(turn *Turn) string {
+	if reply := e.pendingQuoteDirection(turn); reply != "" && e.quoteConversation() {
+		return reply
+	}
 	if turn == nil || turn.Transcript == "" || turn.interruption != nil || !e.quoteConversation() {
 		return ""
 	}

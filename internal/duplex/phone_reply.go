@@ -135,15 +135,19 @@ func (f *phoneReply) finish(input string, needsReply bool) string {
 // During the early ASR round trip, a settled, complete hypothesis can already
 // start speculative work. The existing final match still gates all playback.
 func (e *Engine) speculatePendingFinal(run *asrRun, now time.Time) {
-	if run == nil || !e.quoteConversation() || run.changedAt.IsZero() ||
-		now.Sub(run.changedAt) < 40*time.Millisecond ||
-		e.vad.TrailingSilenceMS() < 40 || !fillerThoughtComplete(run.lastText) {
+	if run == nil || !e.quoteConversation() || run.changedAt.IsZero() {
+		return
+	}
+	// Match maybeSpeculate for explicitly ended questions. This only begins
+	// preparation; the final transcript still gates playback and tool calls.
+	explicit := e.hold == nil && completeQuestion.MatchString(run.lastText) && !e.acknowledging(run.lastText)
+	if !explicit && (now.Sub(run.changedAt) < 40*time.Millisecond || e.vad.TrailingSilenceMS() < 40 || !fillerThoughtComplete(run.lastText)) {
 		return
 	}
 	e.speculateOnFinal(run.lastText)
 }
 
-var completeQuestion = regexp.MustCompile(`(?:吗|呢|多少|多少钱|什么意思|怎么办|怎么处理|怎么算)[？?。]?$|[？?]$`)
+var completeQuestion = regexp.MustCompile(`(?:吗|呢|多少|多少钱|是什么|什么意思|怎么办|怎么处理|怎么赔|怎么算|多久)[啊呀哦]?[？?。]?$|[？?]$`)
 
 // For a simple two-subject comparison, an answer can restart both
 // definitions while the second one is still being synthesized. Block a

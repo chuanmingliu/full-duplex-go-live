@@ -1,0 +1,77 @@
+package duplex
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Formatting directions can arrive as separate ASR finals while the same
+// quote is running. They belong to the result, not a new pricing request.
+var (
+	quoteReadyDirection    = regexp.MustCompile(`^(?:等)?(?:报价|保费|结果)?(?:出来|算完|算好|好了)(?:了|以后|后|之后)?(?:先)?(?:说|告诉|通知|提醒|跟我说)(?:我|一声|一下|我一声|一声我)?(?:报价|结果)?(?:算好了|出来了|好了)?[啊吧哈]?$`)
+	quoteCoverageDirection = regexp.MustCompile(`^(?:然后|接着|再|先|还要|也)?(?:跟我|给我)?(?:说说?|讲讲?|介绍|告诉我)(?:一下|下)?(?:这个|这份)?(?:方案)?(?:的)?(?:保障范围|保哪些|保什么|包含哪些险种|有哪些保障|险种明细)[啊吧哈]?$`)
+	quoteTotalDirection    = regexp.MustCompile(`^(?:最后|然后|再|接着)(?:再)?(?:跟我|给我)?(?:说|报|告诉我)(?:一下|下)?(?:总价|合计|总保费|价格|多少钱)[啊吧哈]?$`)
+)
+
+func quoteDirection(text string) string {
+	if reply := singleQuoteDirection(text); reply != "" {
+		return reply
+	}
+	parts := strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("，,。；;", r) })
+	if len(parts) < 2 {
+		return ""
+	}
+	for _, part := range parts {
+		if singleQuoteDirection(part) == "" {
+			return ""
+		}
+	}
+	return "好，我按您说的顺序来。"
+}
+
+func singleQuoteDirection(text string) string {
+	switch text := NormalizePhrase(text); {
+	case quoteReadyDirection.MatchString(text):
+		return "收到结果我就告诉您。"
+	case quoteCoverageDirection.MatchString(text):
+		return "好，我会把保障范围讲清楚。"
+	case quoteTotalDirection.MatchString(text):
+		return "行，最后说总价。"
+	}
+	return ""
+}
+
+func (e *Engine) pendingQuoteDirection(turn *Turn) string {
+	if !e.opts.Cfg.Duplex.QuoteInterruptionRecovery || turn == nil || turn.Transcript == "" || e.tools == nil || e.tools.quoteRevision != nil {
+		return ""
+	}
+	if reply := quoteDirection(turn.Transcript); reply != "" && e.pendingQuoteID() != "" {
+		return reply
+	}
+	return ""
+}
+
+type quoteScopeRequestState struct {
+	task      string
+	priceOnly bool
+}
+
+// This runs only on committed caller input. A speculative transcript must
+// never change which parts of an eventual quote are spoken.
+func (e *Engine) rememberQuoteScope(turn *Turn) {
+	if !e.opts.Cfg.Duplex.QuoteInterruptionRecovery || e.tools == nil {
+		return
+	}
+	id := e.pendingQuoteID()
+	if id == "" {
+		return
+	}
+	priceOnly := quotePriceOnly.MatchString(turn.Transcript)
+	// A separate product question ("交强险保什么？") is answered now. It
+	// must not widen a previously narrowed callback to the entire plan.
+	text := NormalizePhrase(turn.Transcript)
+	direction := quoteCoverageDirection.MatchString(text) || (quoteDirection(turn.Transcript) != "" && coverageRequest.MatchString(text))
+	if priceOnly || direction || (coverageRequest.MatchString(text) && (strings.Contains(text, "方案") || strings.Contains(text, "保障范围"))) {
+		e.tools.readoutScope = quoteScopeRequestState{task: id, priceOnly: priceOnly}
+	}
+}

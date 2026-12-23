@@ -73,6 +73,9 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 		if amount := recoverableQuoteTotal(task); amount != "" {
 			delivery.total = quoteTotalPlayback{amount: amount, owner: turn.ID, pending: true}
 			delivery.coverageRequested, delivery.priceOnly = e.quoteCoverageScope(turn)
+			if scope := e.tools.readoutScope; scope.task != "" && scope.task == task.ID {
+				delivery.coverageRequested, delivery.priceOnly = !scope.priceOnly, scope.priceOnly
+			}
 			if delivery.coverageRequested {
 				delivery.coverage = coverageSummary(quotedLines(delivery), nil)
 			}
@@ -149,6 +152,15 @@ func (e *Engine) quoteRecoveryPrompt(turn *Turn) string {
 	facts := ""
 	if e.tools.lastResult != d.task {
 		facts = "\n本次报价的权威工具结果：" + lastResultLine(d.task)
+	}
+	// Completed single-plan quotes no longer need section and interruption
+	// instructions appended to every unrelated turn. Keep the facts, task ID
+	// and revision policy for subsequent price and change requests.
+	if d.status == "complete" && d.total.heardBy != "" && turn != nil && turn.Transcript != "" {
+		return "【报价讲解进度】" + string(state) + facts + "\n已完整播报。只回答当前问题，不主动提醒或重复报价。客户明确要求重报时依据工具结果，修改方案须重新报价。" + e.quoteRevisionRecoveryNote(turn)
+	}
+	if d.coverageRequested && turn != nil && turn.ID == d.initialTurn && d.status == "pending" {
+		facts += "\n按客户指定的开场语报结果，先说明本次实际选择的保障范围，再报合计。用简短完整的分句说明各项保障，再给一次总价。"
 	}
 	if d.coverageRemaining() > 0 && d.status == "interrupted" {
 		facts += "\n保障范围还没讲完。先简短回答客户当前的问题，系统随后会接着说明未讲完的保障并补上未播的总价。除非客户直接问金额或保障范围，本轮不要重复播报。客户要求暂停、取消或修改时仍须调用相应工具。"

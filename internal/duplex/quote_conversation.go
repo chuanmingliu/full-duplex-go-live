@@ -42,6 +42,13 @@ func (e *Engine) waitingQuoteID(turn *Turn) string {
 	if turn == nil || e.tools == nil || !waitingForQuote.MatchString(NormalizePhrase(turn.Transcript)) {
 		return ""
 	}
+	return e.pendingQuoteID()
+}
+
+func (e *Engine) pendingQuoteID() string {
+	if e.tools == nil {
+		return ""
+	}
 	id := e.tools.latest["quote_total"]
 	if task := e.tools.tasks[id]; task != nil && !task.Cancelled() {
 		return id

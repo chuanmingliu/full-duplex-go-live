@@ -522,7 +522,16 @@ func (e *Engine) onEarlyRunEvent(run *asrRun, ev asrEvent) {
 	case ev.res.Final:
 		text = joinTranscript(run.prefix, strings.TrimSpace(ev.res.Text))
 	default:
-		// A hypothesis for audio already sent. The final is right behind it.
+		// An explicit question can arrive just after the early close. Prepare
+		// only while the continuation is silent. Do not update either ASR
+		// run: onEarlyFinal still cancels a guess if the words change.
+		cur := e.asrRun
+		if e.userOpen && cur != nil && cur.continuation && !cur.finalSeen && !cur.sendDone && cur.raw == "" &&
+			e.vad.ActiveMS() == cur.activeAtOpen && e.quoteConversation() {
+			if partial := strings.TrimSpace(ev.res.Text); completeQuestion.MatchString(partial) {
+				e.speculateOnFinal(joinTranscript(run.prefix, partial))
+			}
+		}
 		return
 	}
 	e.earlyRun = nil
@@ -1359,6 +1368,7 @@ func (e *Engine) commitTurn(turn *Turn) {
 		return
 	}
 	if e.tools != nil {
+		e.rememberQuoteScope(turn)
 		e.tools.callerTurns++
 		e.tools.silence.attempts = 0
 		e.tools.silence.lastTemplate = ""

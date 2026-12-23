@@ -1402,7 +1402,7 @@ func (p *speechPipe) confirmed() bool {
 // there once said: everything a pipe of fixed phrases says, and of an ordinary
 // answer the segments short enough to be said again — its opening clauses.
 func (p *speechPipe) remembers(text string) bool {
-	if p.readout {
+	if p.readout || (p.turn != nil && p.turn.Scripted && p.turn.QuoteResult) {
 		return false // authoritative quote audio stays within this call
 	}
 	if p.cacheable {

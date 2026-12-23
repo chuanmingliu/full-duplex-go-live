@@ -179,7 +179,15 @@ func (e *Engine) bindInterruption(t *Turn) {
 func (e *Engine) ownsObligation(cp *live.InterruptionContext) bool {
 	// The dedicated result path owns interrupted readouts. A second,
 	// free-form generation could duplicate the callback or change its price.
-	return cp != nil && cp.ItemID != "" && cp.Request != "" && (e.tools == nil || e.tools.lastResultTurn != cp.ItemID)
+	if cp == nil || cp.ItemID == "" || cp.Request == "" {
+		return false
+	}
+	// A delivery instruction is saved on the in-flight task. Its acknowledgment
+	// is disposable; replaying it later would promise an already returned result.
+	if e.opts.Cfg.Duplex.QuoteInterruptionRecovery && e.pendingQuoteID() != "" && quoteDirection(cp.Request) != "" {
+		return false
+	}
+	return e.tools == nil || e.tools.lastResultTurn != cp.ItemID
 }
 
 // Speaker attribution can still be pending when ASR supplies enough words
