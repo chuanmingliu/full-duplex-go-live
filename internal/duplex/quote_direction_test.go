@@ -67,3 +67,28 @@ func TestExplicitQuestionBeforeASRFinal(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingQuoteDirectionsIgnorePausesInsideClauses(t *testing.T) {
+	e, task, _, turn := coalescedQuote(t)
+	e.opts.Cfg.Duplex.QuoteInterruptionRecovery = true
+	for _, txt := range []string{
+		"再说，方案的保障范围，最后报总价。",
+		"再说方案的保障范围最后报总价",
+		"算完，先说一声算好了。再讲一下，这份方案的保障范围，最后再报合计。",
+	} {
+		turn.Transcript = txt
+		if got := e.pendingQuoteDirection(turn); got == "" || strings.Contains(got, "算好了") {
+			t.Errorf("unhandled order instruction %q: %q", txt, got)
+		}
+		e.rememberQuoteScope(turn)
+		if e.tools.readoutScope.task != task.ID || e.tools.readoutScope.priceOnly {
+			t.Fatal("missing coverage scope")
+		}
+	}
+	for _, txt := range []string{"再说方案的保障范围，三者改四百万，最后报总价。", "再说方案的保障范围，交强险要买吗？", "别再说方案的保障范围，最后报总价。"} {
+		turn.Transcript = txt
+		if got := e.pendingQuoteDirection(turn); got != "" {
+			t.Fatalf("swallowed %q", txt)
+		}
+	}
+}
