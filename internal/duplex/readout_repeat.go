@@ -11,12 +11,22 @@ import (
 // readoutRepeatFilter removes at most one exact leading copy of a readout that
 // the same turn has already queued. While a match is incomplete, matched is
 // enough to retain it: those bytes are already in readout. It never searches
-// later text, normalizes numbers, or removes a partial/mismatched prefix.
+// later text or normalizes numbers. For grouped quotes only, the first
+// complete sentence (the total) is also a valid standalone repeat.
 type readoutRepeatFilter struct {
-	readout  string
-	matched  int
-	done     bool
-	resuming bool
+	readout      string
+	matched      int
+	done         bool
+	resuming     bool
+	groupedTotal string
+}
+
+func (t *Turn) readoutFilter() readoutRepeatFilter {
+	f := newReadoutRepeatFilter(t.Readout)
+	if len(t.readoutGroups) > 1 {
+		f.groupedTotal = t.readoutGroups[0]
+	}
+	return f
 }
 
 // A continuation can start by copying the answer just heard, replacing
@@ -65,8 +75,20 @@ func (f *readoutRepeatFilter) Push(text string) string {
 	remaining := f.readout[f.matched:]
 	n := min(len(remaining), len(text))
 	if remaining[:n] != text[:n] {
+		value := f.readout[:f.matched] + text
 		f.done = true
-		return f.readout[:f.matched] + text
+		if total := f.groupedTotal; total != "" {
+			// Prefer a complete readout match. If the model instead recaps
+			// only the total, retain its question and any changed amount.
+			if rest, ok := strings.CutPrefix(value, total); ok {
+				return rest
+			}
+			// An announcement can also arrive one token at a time. The
+			// replacement filter has no alternatives, so this retries once.
+			*f = newReadoutRepeatFilter("报价出来了，" + total)
+			return f.Push(value)
+		}
+		return value
 	}
 	f.matched += n
 	if f.matched < len(f.readout) {
@@ -94,5 +116,8 @@ func (f *readoutRepeatFilter) Flush() string {
 		return ""
 	}
 	f.done = true
+	if f.groupedTotal != "" && f.matched == len(f.groupedTotal) {
+		return ""
+	}
 	return f.readout[:f.matched]
 }

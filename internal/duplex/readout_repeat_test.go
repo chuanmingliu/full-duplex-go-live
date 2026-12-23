@@ -46,7 +46,7 @@ type readoutBackendResult struct {
 	firstToken                                      time.Time
 }
 
-func runReadoutBackend(t *testing.T, opening, readout string, deltas []provider.LLMDelta, abort string) readoutBackendResult {
+func runReadoutBackend(t *testing.T, opening, readout string, deltas []provider.LLMDelta, abort string, groups ...string) readoutBackendResult {
 	t.Helper()
 	cfg := testConfig()
 	cfg.Duplex.PlaybackPaced = false
@@ -61,6 +61,7 @@ func runReadoutBackend(t *testing.T, opening, readout string, deltas []provider.
 	t.Cleanup(e.Close)
 	turn := e.tracker.Begin("", false)
 	turn.Opening, turn.Readout = opening, readout
+	turn.readoutGroups = groups
 	e.commitTurn(turn)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -279,5 +280,56 @@ func TestReadoutRepeatFilterRequiresSentenceBoundary(t *testing.T) {
 		if got := filter.Push(text); got != "" {
 			t.Errorf("complete exact sentence was not suppressed: %q", text)
 		}
+	}
+}
+
+func TestGroupedQuoteClosingEcho(t *testing.T) {
+	groups := []string{"一共10316元。", "三者险保200万，保费是1305元。", "交强险是950元，车船税是420元。"}
+	readout := strings.Join(groups, "")
+	question := "您看这个方案怎么样？"
+	for _, tc := range []struct {
+		prefix string
+		want   string
+	}{
+		{"报价出来了，一共10316元。", ""},
+		{"一共10316元。", ""},
+		{readout, ""},
+		{"报价出来了，一共10316.5元。", "报价出来了，一共10316.5元。"},
+		{"一共10316元吗？", "一共10316元吗？"},
+		{"之前一共10316元。", "之前一共10316元。"},
+	} {
+		var deltas []provider.LLMDelta
+		for _, ch := range tc.prefix + question {
+			deltas = append(deltas, provider.LLMDelta{Text: string(ch)})
+		}
+		result := runReadoutBackend(t, "", readout, deltas, "", groups...)
+		if result.response != readout+tc.want+question || result.deltas != tc.want+question {
+			t.Errorf("closing %q gave response %q, deltas %q", tc.prefix, result.response, result.deltas)
+		}
+	}
+}
+
+func TestGroupedQuoteTotalBoundary(t *testing.T) {
+	groups := []string{"一共312.5元。", "车船税是200元。"}
+	turn := Turn{Readout: strings.Join(groups, ""), readoutGroups: groups}
+	for _, tc := range []struct{ in, want string }{
+		{"一共312.5元。", ""},
+		{"一共312.5元", "一共312.5元"},
+		{"报价出来了，一共312.5元。还需要调整吗？", "还需要调整吗？"},
+		{"报价出来了，一共312.50元。", "报价出来了，一共312.50元。"},
+		{"报价出来了，一共312", "报价出来了，一共312"},
+		{"一共312.5元。可以吗？", "可以吗？"},
+	} {
+		for i := 0; i <= len(tc.in); i++ {
+			f := turn.readoutFilter()
+			if got := f.Push(tc.in[:i]) + f.Push(tc.in[i:]) + f.Flush(); got != tc.want {
+				t.Fatalf("split %d of %q gave %q", i, tc.in, got)
+			}
+		}
+	}
+	turn.readoutGroups = nil
+	f := turn.readoutFilter()
+	if got := f.Push(groups[0]) + f.Flush(); got != groups[0] {
+		t.Fatalf("custom readout lost %q", groups[0])
 	}
 }

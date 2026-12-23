@@ -567,7 +567,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		e.renderUserPrompt(req.Messages, *job.userPrompt, turn.ID)
 	}
 	directReply := job.directReply
-	repeatedReadout := newReadoutRepeatFilter(turn.Readout)
+	repeatedReadout := turn.readoutFilter()
 	if turn.combined != nil {
 		req = turn.combined.request(req)
 	} else if turn.resumePoint != nil {
