@@ -37,18 +37,32 @@ func (f *phoneReply) readHistory(messages []provider.Message) {
 	if !f.enabled {
 		return
 	}
+	sameQuestion := f.purchase
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
-		if m.Role == provider.RoleAssistant && f.previous == "" {
-			f.previous = NormalizePhrase(m.Content)
+		if m.Role == provider.RoleAssistant && (sameQuestion || f.previous == "") {
+			text := NormalizePhrase(m.Content)
+			if f.previous == "" {
+				f.previous = text
+			}
+			if sameQuestion {
+				for j, reply := range checkoutHelp {
+					if strings.HasSuffix(text, NormalizePhrase(reply)) {
+						f.checkoutUsed[j] = true
+					}
+				}
+			}
 		}
-		if f.checkout && m.Role == provider.RoleUser {
+		if m.Role == provider.RoleUser {
 			text := NormalizePhrase(m.Content)
 			if declinedChannel.MatchString(text) {
 				f.checkout = false
 			}
+			if !checkoutQuestion(text) {
+				sameQuestion = false
+			}
 		}
-		if f.previous != "" && !f.checkout {
+		if f.previous != "" && !f.checkout && !sameQuestion {
 			return
 		}
 	}
@@ -56,23 +70,32 @@ func (f *phoneReply) readHistory(messages []provider.Message) {
 
 const checkoutSteps = "先核对车辆信息、险种和保费，确认无误后提交投保，再按提示付款。"
 
+// Exhaust each concrete step or diagnostic once in a checkout exchange.
+// New subjects reset this short history, but do not erase a channel refusal.
+var checkoutHelp = [...]string{
+	checkoutSteps,
+	"您是还没找到投保入口，还是到了付款这一步？",
+	"从您选好的报价方案进入投保，检查投保信息后再确认支付。",
+}
+
 func (f *phoneReply) fallback(input string) string {
 	text := NormalizePhrase(input)
 	if checkoutDecline.MatchString(text) {
 		return "好的。"
 	}
 	if f.purchase {
-
-		const clarify = "您是还没找到投保入口，还是到了付款这一步？"
-		switch {
-		case strings.HasSuffix(f.previous, NormalizePhrase(checkoutSteps)):
-			f.clarified = true
-			return clarify
-		case strings.HasSuffix(f.previous, NormalizePhrase(clarify)):
-			return "从您选好的报价方案进入投保，检查投保信息后再确认支付。"
-		default:
-			return checkoutSteps
+		for i, reply := range checkoutHelp {
+			if !f.checkoutUsed[i] {
+				f.clarified = strings.HasSuffix(reply, "？")
+				return reply
+			}
 		}
+		f.clarified = true
+		const locate = "您现在看到哪一步了？我从那儿接着讲。"
+		if strings.HasSuffix(f.previous, NormalizePhrase(locate)) {
+			return "方便说说卡在哪儿吗？比如找不到入口，还是提交不了？"
+		}
+		return locate
 	}
 	f.clarified = true
 	reply := "您还有哪儿想了解的？"

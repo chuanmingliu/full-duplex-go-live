@@ -38,19 +38,20 @@ func blockChannelPitch(input string) bool {
 // recovery. Keep a leading acknowledgement with its clause so removing a
 // pitch cannot leave the caller with only "好的，".
 type phoneReply struct {
-	comparison  *spokenComparison
-	enabled     bool
-	document    bool
-	purchase    bool // explicit question about how to place an order
-	checkout    bool // self-service steps still allowed in this sentence
-	previous    string
-	clarified   bool
-	pending     string
-	lead        string
-	conditional bool
-	sent        bool
-	stopped     bool
-	afterClause bool
+	comparison   *spokenComparison
+	enabled      bool
+	document     bool
+	purchase     bool // explicit question about how to place an order
+	checkout     bool // self-service steps still allowed in this sentence
+	previous     string
+	checkoutUsed [len(checkoutHelp)]bool
+	clarified    bool
+	pending      string
+	lead         string
+	conditional  bool
+	sent         bool
+	stopped      bool
+	afterClause  bool
 }
 
 func newPhoneReply(enabled bool, input string) phoneReply {

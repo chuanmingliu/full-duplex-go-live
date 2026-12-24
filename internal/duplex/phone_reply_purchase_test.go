@@ -54,6 +54,7 @@ func TestPhonePurchaseInstructions(t *testing.T) {
 func TestPhoneBlockedCheckoutRetainsQuestion(t *testing.T) {
 	const correction = "我说怎么购买。"
 	var history []provider.Message
+	seen := map[string]bool{}
 	for _, answer := range []string{"我给您发个链接。", "您再加一下我的微信。", "您还有哪儿想了解的？", "我给您发个链接。"} {
 		f := newPhoneReply(blockChannelPitch(correction), correction)
 		f.readHistory(history)
@@ -65,9 +66,10 @@ func TestPhoneBlockedCheckoutRetainsQuestion(t *testing.T) {
 		if got == "" || strings.Contains(got, "还有哪儿") || strings.Contains(got, "发") || strings.Contains(got, "微信") {
 			t.Errorf("blocked %q yielded %q", answer, got)
 		}
-		if len(history) > 0 && history[len(history)-1].Content == got {
-			t.Errorf("repeated reply %q", got)
+		if seen[got] {
+			t.Errorf("cycled back to an earlier reply %q", got)
 		}
+		seen[got] = true
 		if f.clarified != strings.Contains(got, "？") {
 			t.Errorf("clarification status lost for %q", got)
 		}
@@ -141,5 +143,19 @@ func TestPhoneIncompleteConditionalAndContactPitch(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: got %q want %q", tc.reply, got, tc.want)
 		}
+	}
+}
+
+func TestCheckoutRepairResetsWithNewTopic(t *testing.T) {
+	f := newPhoneReply(true, "如何购买？")
+	f.readHistory([]provider.Message{
+		{Role: provider.RoleUser, Content: "怎么买？"},
+		{Role: provider.RoleAssistant, Content: checkoutSteps},
+		{Role: provider.RoleUser, Content: "换一个方案，不用微信。"},
+		{Role: provider.RoleAssistant, Content: "好。"},
+		{Role: provider.RoleUser, Content: "如何购买？"},
+	})
+	if f.checkout || f.fallback("如何购买？") != checkoutSteps {
+		t.Fatal("new question inherited prior steps or forgot refusal")
 	}
 }
