@@ -163,3 +163,56 @@ func TestForegroundReadbackSettlesOnlyTheStagedLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotePromptSharedMedicalReadback(t *testing.T) {
+	const request = "这三项都按共享保额加上，然后重新报个价。"
+	const riders = `{"config":{"医保外用药责任险-三者":"共享保额","医保外用药责任险-司机":"共享保额","医保外用药责任险-乘客":"共享保额"}}`
+	const readback = "三者、司机和乘客的医保外用药都按共享保额。"
+	setup := func() *Engine {
+		e := comparisonChoiceEngine()
+		opts := e.tools.quoteBrief.Plans["motor"].Options
+		opts[driverMedical], opts[passengerMedical] = []string{"共享保额"}, []string{"共享保额"}
+		return e
+	}
+	t.Run("after cut comparison", func(t *testing.T) {
+		e := setup()
+		e.tools.lastResult.Request.Arguments = json.RawMessage(twoLimitArgs)
+		e.tools.lastResultCut = true
+		hear := func(text string) { e.requestedLiability.hear(text, e.liabilityOptions()) }
+		hear("比较三者险三百万和四百万。")
+		hear("你叫什么名字？")
+		const choice = "小翠儿，我选三百万那档。"
+		hear(choice)
+		before, version := e.memorySnapshot()
+		if got := e.quotePromptReply(stagePromptTest(t, e, choice, twoLimitArgs)); got != "三者险按300万，还有其他保障要调整吗？" {
+			t.Fatalf("choice readback: %q", got)
+		}
+		hear("医保外，用药怎么选？")
+		hear(request)
+		p := stagePromptTest(t, e, request, riders)
+		if got := e.quotePromptReply(p); got != "三者险按300万，"+readback+"其他保障还需要改吗？" {
+			t.Fatalf("readback: %q, stage: %s", got, p.outputs["stage"])
+		}
+		if after, v := e.memorySnapshot(); v != version || string(after) != string(before) || e.tools.confirmedRevision != "" {
+			t.Fatal("readback committed a revision without approval")
+		}
+	})
+	t.Run("only staged additions", func(t *testing.T) {
+		e := setup()
+		p := stagePromptTest(t, e, "三项都按共享保额，加上。", riders)
+		if got := e.quotePromptReply(p); got != readback+"还有其他保障要调整吗？" {
+			t.Fatalf("read back unstaged coverage: %q", got)
+		}
+		for _, text := range []string{"这三项不要按共享保额加上。", "这三项都按共享保额加上？", "三项都按共享保额加上，免赔额是什么意思？"} {
+			p.turn.Transcript = text
+			if got := e.quotePromptReply(p); got != "" {
+				t.Errorf("unexpected automatic readback for %q: %s", text, got)
+			}
+		}
+		p.turn.Transcript = request
+		delete(e.tools.quoteBrief.Plans["motor"].Options, driverMedical)
+		if got := e.quotePromptReply(p); got != "" {
+			t.Fatalf("read back unavailable coverage: %q", got)
+		}
+	})
+}

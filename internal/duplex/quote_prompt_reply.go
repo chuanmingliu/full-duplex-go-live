@@ -14,6 +14,10 @@ var twoLimitComparison = regexp.MustCompile(
 		"([0-9一二两三四五六七八九十百]+万)(?:和|跟|与|还有|以及)([0-9一二两三四五六七八九十百]+万)" +
 		"(?:这两档|两档)?(?:的)?(?:保费|价格|差价|差多少|差多少钱|分别多少钱)?(?:吧|其他不变|其他保障不变)*$")
 
+// A request to add all three shared riders can include a request to reprice.
+// Neither clause authorizes bypassing the existing confirmation step.
+var sharedMedicalRequest = regexp.MustCompile(`^(?:那|请|麻烦|帮我)*(?:这|那)?(?:三|3)项(?:医保外用药)?(?:都|全部)?(?:按|选|用)共享保额(?:加上|加进去)?(?:(?:然后|再)?(?:重新)?报(?:一下|个)?(?:总价|价|价格))?(?:吧)?$`)
+
 // This is a readback of a successful stage, never a confirmation or a quote.
 // Match the actual tool receipt against current state, including its note:
 // some clarification results have the same status but a different instruction.
@@ -38,10 +42,29 @@ func (e *Engine) quotePromptReply(p *pendingResponse) string {
 	if !e.quoteRevisionCurrent(rev, memory) {
 		return ""
 	}
-	options := e.quoteSchema().Options["三者险"]
+	catalog := e.quoteSchema().Options
+	options := catalog["三者险"]
 	question := "还有其他保障要调整吗？"
 	if e.tools.quoteRevisionSerial%2 == 0 {
 		question = "其他保障还需要改吗？"
+	}
+	if len(rev.Configs) == 0 && (len(rev.Config) == 3 || len(rev.Config) == 4) &&
+		!strings.ContainsAny(t.Transcript, "？?") && sharedMedicalRequest.MatchString(NormalizePhrase(t.Transcript)) {
+		for _, rider := range []string{thirdPartyMedical, driverMedical, passengerMedical} {
+			if rev.Config[rider] != "共享保额" || !slices.Contains(catalog[rider], "共享保额") {
+				return ""
+			}
+		}
+		// Only a staged change can supply the limit, never the previous quote.
+		prefix := ""
+		if len(rev.Config) == 4 {
+			limit, _ := rev.Config["三者险"].(string)
+			if limit == "" || !slices.Contains(options, limit) {
+				return ""
+			}
+			prefix = "三者险按" + limit + "，"
+		}
+		return prefix + "三者、司机和乘客的医保外用药都按共享保额。" + question
 	}
 	if len(rev.Config) == 1 && len(rev.Configs) == 0 {
 		limit := liabilityLimit(strings.Replace(t.Transcript, "换成", "改成", 1))

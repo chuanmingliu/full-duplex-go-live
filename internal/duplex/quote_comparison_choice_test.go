@@ -101,6 +101,10 @@ func TestQuoteComparisonNoImplicitChoice(t *testing.T) {
 		{"", "选三百万吧。"},
 		{"三者险三百万。", "选三百万吧。"},
 		{"三者险三百万和四百万。", "我不选三百万。"},
+		{"三者险三百万和四百万。", "小翠儿，我不选三百万那档。"},
+		{"三者险三百万和四百万。", "小翠，我选三百万还是四百万？"},
+		{"三者险三百万和四百万。", "小翠儿，我选三百万那档？"},
+		{"", "小翠儿，我选三百万那档。"},
 		{"三者险三百万和四百万。", "那就选三百万还是四百万？"},
 		{"三者险三百万和四百万。", "选三百万的吧？"},
 		{"三者险三百万和四百万。", "三百万是不是最便宜？"},
@@ -175,6 +179,15 @@ func TestQuoteComparisonSelectsMatchingVariant(t *testing.T) {
 // Replay the ASR finals as separate caller turns. The tool arguments first omit
 // a comparison tier, then replay both variants despite the caller's choice.
 func TestQuoteComparisonSplitASRServerDispatch(t *testing.T) {
+	t.Run("split", func(t *testing.T) {
+		testQuoteComparisonDispatch(t, false, "那就选，三百万吧。", "三项都按共享保额，加上。")
+	})
+	t.Run("address_after_cut", func(t *testing.T) {
+		testQuoteComparisonDispatch(t, true, "小翠儿，我选三百万那档。", "这三项都按共享保额加上，然后重新报个价。")
+	})
+}
+
+func testQuoteComparisonDispatch(t *testing.T, cut bool, choiceText, addText string) {
 	opts := quoteConfig()
 	c := newCollector(opts.Cfg.ClientRate)
 	q := &blockedRevisionQuote{requests: make(chan tools.Request, 4)}
@@ -228,14 +241,18 @@ func TestQuoteComparisonSplitASRServerDispatch(t *testing.T) {
 	// The returned comparison refers to the exact arguments sent to the executor.
 	e.post(func() {
 		e.tools.lastResult = &tools.Task{Tool: e.tools.byName["quote_total"], Request: compared, Result: tools.Result{Output: json.RawMessage(`{"status":"quote"}`)}}
+		e.tools.lastResultCut = cut
+		if cut {
+			e.tools.lastResultHeard = "三者险三百万的方案"
+		}
 	})
 	run("你叫什么名字？", "")
-	choice := run("那就选，三百万吧。", string(compared.Arguments))
+	choice := run(choiceText, string(compared.Arguments))
 	if !choice.forced || choice.pending == nil || len(choice.pending.Configs) != 0 || choice.pending.Config["三者险"] != "300万" {
 		t.Fatalf("missing single choice: forced=%t pending=%+v", choice.forced, choice.pending)
 	}
-	run("医保外用药，怎么选？", "")
-	added := run("三项都按共享保额，加上。", `{"config":{"医保外用药责任险-三者":"共享保额","医保外用药责任险-司机":"共享保额","医保外用药责任险-乘客":"共享保额"}}`).pending
+	run("医保外，用药怎么选？", "")
+	added := run(addText, `{"config":{"医保外用药责任险-三者":"共享保额","医保外用药责任险-司机":"共享保额","医保外用药责任险-乘客":"共享保额"}}`).pending
 	if added == nil || len(added.Config) != 4 || added.Config["三者险"] != "300万" {
 		t.Fatalf("lost choice on rider addition: %+v", added)
 	}

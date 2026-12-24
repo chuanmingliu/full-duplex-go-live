@@ -21,8 +21,15 @@ var initialPriceRequest = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|�
 // needs contextual interpretation. Limit the shortcut to the opening exchange.
 var initialQuoteContext = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|喂|你好|您好|你是(?:谁|哪位)?|你说|是?保?(?:多少天|多久)|默认方案|车险|保险)*$`)
 
+// A self-contained instruction names both the saved plan and the price
+// action. Only that form can follow a standalone purchase procedure.
+// A bare "多少钱" might refer to a fee mentioned in those instructions.
+var savedPriceAction = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|那|先|请|就|帮我|给我|麻烦|你|您)*(?:按|用)(?:这个|这份)?默认方案(?:帮我|给我|先|直接)?(?:报|算|查)(?:一下|下|个)?(?:总价|保费|价格|价)(?:吧|啊)?$`)
+
 func (e *Engine) canQuoteDefault(text string) bool {
-	if !initialPriceRequest.MatchString(NormalizePhrase(text)) {
+	request := NormalizePhrase(text)
+	explicit := savedPriceAction.MatchString(request)
+	if !explicit && !initialPriceRequest.MatchString(request) {
 		return false
 	}
 	ts := e.tools
@@ -33,13 +40,17 @@ func (e *Engine) canQuoteDefault(text string) bool {
 		len(e.requestedLiability.tiers) > 0 || e.requestedLiability.restricted {
 		return false
 	}
+	eligiblePrior := func(s string) bool {
+		s = NormalizePhrase(s)
+		return initialQuoteContext.MatchString(s) || (explicit && plainCheckout.MatchString(s) && checkoutQuestion(s))
+	}
 	// ASR may split “三者险，多少钱” across two caller turns. The first
 	// part may still be awaiting a response and absent from history.
-	if last := e.lastCommitted; last != nil && !e.recordedUser[last.ID] && !initialQuoteContext.MatchString(NormalizePhrase(last.Transcript)) {
+	if last := e.lastCommitted; last != nil && !e.recordedUser[last.ID] && !eligiblePrior(last.Transcript) {
 		return false
 	}
 	for _, m := range e.history {
-		if m.Role == provider.RoleUser && !initialQuoteContext.MatchString(NormalizePhrase(m.Content)) {
+		if m.Role == provider.RoleUser && !eligiblePrior(m.Content) {
 			return false
 		}
 	}

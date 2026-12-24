@@ -202,3 +202,37 @@ func TestPriceRequestFulfillsOfferOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitSavedPriceAfterProcedure(t *testing.T) {
+	e := confirmationEngine()
+	e.tools.lastResult = nil
+	e.tools.memory = tools.NewMemory(nil)
+	e.tools.quoteBrief = &tools.QuoteBrief{Plan: "saved", Default: map[string]any{"三者险": "200万"}}
+	e.history = []provider.Message{
+		{Role: provider.RoleUser, Content: "那后面怎么购买？"},
+		{Role: provider.RoleAssistant, Content: checkoutSteps},
+		{Role: provider.RoleUser, Content: "我说怎么，购买。"},
+		{Role: provider.RoleAssistant, Content: checkoutHelp[1]},
+	}
+	for _, q := range []string{"先按默认方案，报个总价吧。", "好的，先按默认方案给我算一下保费。", "帮我按这份默认方案报价。"} {
+		if !e.canQuoteDefault(q) {
+			t.Errorf("missed %q", q)
+		}
+	}
+	for _, q := range []string{"多少钱？", "先按默认方案。", "不要按默认方案报价。", "默认方案。", "按默认方案报个总价，另外怎么买？", "如果按默认方案报价呢？", "先按默认方案，报个总价吧，等等。"} {
+		if e.canQuoteDefault(q) {
+			t.Errorf("accepted ambiguous %q", q)
+		}
+	}
+	for _, q := range []string{"先不报价。", "我还要加项目。", "三者险四百万。", "我说不要买。", "对比一下。"} {
+		e.history = []provider.Message{{Role: provider.RoleUser, Content: q}}
+		if e.canQuoteDefault("按默认方案报个总价。") {
+			t.Errorf("ignored %q", q)
+		}
+	}
+	e.history = nil
+	e.tools.memory = tools.NewMemory(map[string]any{"quote": map[string]any{"车损险": false}})
+	if e.canQuoteDefault("先按默认方案报个价吧。") {
+		t.Fatal("ignored saved changes")
+	}
+}

@@ -90,7 +90,7 @@ var shortPolarQuestion = regexp.MustCompile(`(?:吗|够不够|行不行|对不�
 var alternativeTail = regexp.MustCompile(`^还是(?:[\p{Han}]{1,3}的|包含|包括|不含|不包括|没有|不用|不能|不行|不够|不可以)?(?:呢|啊|呀)?$`)
 var topicFragment = regexp.MustCompile(`^(?:就是|比如|比如说|我是说|我说的是)[\p{Han}]{1,8}$`)
 var topicOnly = regexp.MustCompile(`^(?:那|这个|那个)?[\p{Han}]{1,8}呢$`)
-var barePredicate = regexp.MustCompile(`^(?:能|可以|要|需要|算|能不能|可不可以)[\p{Han}]{0,3}吗$`)
+var barePredicate = regexp.MustCompile(`^(?:也算|也?(?:能|可以|要|需要|算|能不能|可不可以)[\p{Han}]{0,3}吗)$`)
 var topicPredicate = regexp.MustCompile(`^(?:一般|通常|该|要|应该)?(?:怎么|如何)[\p{Han}]{1,3}(?:呢|啊|呀)?$`)
 
 // A hypothetical situation is often transcribed as a statement before
