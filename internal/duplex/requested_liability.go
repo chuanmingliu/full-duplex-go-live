@@ -17,11 +17,17 @@ var liabilityAmount = regexp.MustCompile(`(?:[0-9]+|[一二两三四五六七八
 // 一万零五百四十一 is part of the price, not another liability option.
 var premiumPrefix = regexp.MustCompile(`(?:整单|保费|总价|合计|总共|一共)(?:保费)?(?:是|为|要|共|大概|差不多|就是)*$`)
 
+// A currency amount may be repeated without a label ("按一万零五百元").
+// Require digits below 万 so that a limit like 三百万元 still counts.
+const yuanRemainder = `(?:[[:space:]]*[0-9零〇一二两三四五六七八九十百千])+[[:space:]]*(?:元|块钱?)`
+
+var premiumRemainder = regexp.MustCompile(`^` + yuanRemainder)
+
 func spokenLimits(text string) [][]int {
 	matches := liabilityAmount.FindAllStringIndex(text, -1)
 	limits := matches[:0]
 	for _, pos := range matches {
-		if premiumPrefix.MatchString(NormalizePhrase(text[:pos[0]])) {
+		if premiumRemainder.MatchString(text[pos[1]:]) || premiumPrefix.MatchString(NormalizePhrase(text[:pos[0]])) {
 			continue
 		}
 		limits = append(limits, pos)
@@ -55,8 +61,19 @@ func canonicalLiabilityAmount(amount string) string {
 // question punctuation: "选三百万的吧？" is not a decision.
 var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是)?|定)[，,、 ]*((?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
 
+// A caller can repeat the price alongside a choice. Only parse the choice;
+// the spoken amount cannot set the price or confirm a pending revision.
+var comparisonPriceEcho = regexp.MustCompile(`[，, ]+(?:就按|按|保费是|总价是)(?:[0-9一二两三四五六七八九十百千]+万)?` + yuanRemainder + `(?:吧|了)?[。！! ]*$`)
+
 func spokenComparisonChoice(text string) string {
-	match := comparisonChoice.FindStringSubmatch(strings.TrimSpace(text))
+	text = strings.TrimSpace(text)
+	if echo := comparisonPriceEcho.FindStringIndex(text); echo != nil {
+		text = text[:echo[0]]
+		if rest, ok := strings.CutPrefix(text, "小翠"); ok {
+			text = strings.TrimLeft(rest, "，,？?。！! ")
+		}
+	}
+	match := comparisonChoice.FindStringSubmatch(text)
 	if match == nil {
 		return ""
 	}

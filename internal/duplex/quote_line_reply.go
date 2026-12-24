@@ -70,10 +70,20 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 	if reply := e.deductibleReply(turn); reply != "" {
 		return reply
 	}
+	// The result callback owns the price. Even a barge-in asking for
+	// that same total must not generate another one from chat history.
+	if id := e.repeatedTotalTask(turn.Transcript); id != "" {
+		turn.ackOnly = true // interruptionSnapshot must never turn this wait into a new answer
+		if e.tools.tasks[id] == nil {
+			return "这份方案的核算结果到了。"
+		}
+		return "这份方案的总价还在核算。"
+	}
 	if turn.interruption != nil {
 		return ""
 	}
 	if reply := e.quoteStatusReply(turn); reply != "" {
+		turn.ackOnly = true
 		return reply
 	}
 	ts := e.tools

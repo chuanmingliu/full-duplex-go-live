@@ -324,6 +324,7 @@ func (e *Engine) finishObligation(t *Turn, spoken string) {
 }
 
 func (e *Engine) drainObligations() bool {
+	e.retireRepeatedTotals()
 	q := &e.obligations
 	o := q.next()
 	if o == nil {

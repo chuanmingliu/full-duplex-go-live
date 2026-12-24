@@ -1,0 +1,95 @@
+package duplex
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+// A repeated request for the total of one specific limit is not a new
+// adjustment. Require the whole utterance, so a correction, comparison,
+// additional coverage or independent question still gets its own turn.
+var repeatPlanTotal = regexp.MustCompile(
+	`^(?:嗯|好|那|请|麻烦|你|您|帮我|给我|我想问|我问的是|我说|先|再|就|直接|按|算|报|查|说|看看|一下|下|个)*` +
+		`(?:三者险?|第三者责任险)?(?:保额)?([0-9]+万|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?万|十万)` +
+		`(?:的)?(?:这档|这一档|这份|方案|整单)?(?:的)?(?:总价|总保费|保费合计)(?:是|要)?(?:多少(?:钱)?|算好了吗|出来了吗)?(?:啊|呢|吧|呀)?$`)
+
+var totalSeparators = strings.NewReplacer("，", "", ",", "", " ", "")
+
+// Use the immutable inputs of the current operation, never the previous
+// quote, a recalled price, or the model's description of what's running.
+func (e *Engine) repeatedTotalTask(text string) string {
+	if !strings.Contains(text, "万") {
+		return ""
+	}
+	ts := e.tools
+	id := e.pendingQuoteID()
+	if id == "" || ts.quoteRevision != nil || ts.quoteTaskRevision != ts.quoteRevisionSerial || (ts.quoteTaskID != "" && ts.quoteTaskID != id) || len(ts.unresolvedQuoteRequests) != 0 {
+		return ""
+	}
+	text = strings.TrimSpace(strings.TrimRight(text, "。！!？? "))
+	match := repeatPlanTotal.FindStringSubmatch(totalSeparators.Replace(text))
+	if match == nil {
+		return ""
+	}
+	task := ts.tasks[id]
+	if task == nil {
+		if !e.hasQueuedQuoteResult(id) {
+			return ""
+		}
+		for _, d := range ts.deliveries {
+			if d.task != nil && d.task.ID == id {
+				task = d.task
+				break
+			}
+		}
+	}
+	if task == nil || task.Tool.Name != "quote_total" || task.Request.QuotePlanVersion != e.quotePlanVersion("quote_total") || task.Request.QuoteBaseDefault != ts.quoteBaseDefault {
+		return ""
+	}
+	memory, version := e.memorySnapshot()
+	if task.Request.MemoryVersion != version && !quoteInputsUnchanged(task, memory) {
+		return ""
+	}
+	var args struct {
+		Config          map[string]any
+		Configs         []json.RawMessage
+		CompareCoverage string `json:"compare_coverage"`
+	}
+	if json.Unmarshal(task.Request.Arguments, &args) != nil || len(args.Configs) > 0 || args.CompareCoverage != "" {
+		return ""
+	}
+	limit, explicit := args.Config["三者险"]
+	if !explicit {
+		var saved struct{ Quote map[string]any }
+		if json.Unmarshal(task.Request.Memory, &saved) != nil {
+			return ""
+		}
+		limit = saved.Quote["三者险"]
+	}
+	if limit != canonicalLiabilityAmount(match[1]) {
+		return ""
+	}
+	return id
+}
+
+// A price-only wait can be interrupted before the final ASR turn or before
+// the quote result is queued. Never let such a checkpoint outrank its own
+// callback. Keep other questions and any response already being spoken.
+func (e *Engine) retireRepeatedTotals() {
+	q := &e.obligations
+	if len(q.stack) == 0 || e.pendingQuoteID() == "" {
+		return
+	}
+	kept := q.stack[:0]
+	for _, o := range q.stack {
+		if o.owner == nil {
+			if id := e.repeatedTotalTask(o.checkpoint.Request); id != "" {
+				e.log.Info("quote: callback owns interrupted total request", "task", id, "source", o.checkpoint.ItemID)
+				continue
+			}
+		}
+		kept = append(kept, o)
+	}
+	q.stack = kept
+}

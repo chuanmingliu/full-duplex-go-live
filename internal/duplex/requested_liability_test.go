@@ -133,3 +133,55 @@ func TestSpokenPremiumIsNotAnotherLimit(t *testing.T) {
 		t.Fatal("ignored an explicit unsupported tier")
 	}
 }
+
+func TestSpokenLimitExcludesPartialYuanAmount(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want []string
+	}{
+		{"小翠？那我选三百万那档，就按一万零五百四十一元。", []string{"300万"}},
+		{"三者险400万，就按1万 2536 元。", []string{"400万"}},
+		{"一万两千块是三者险两百万那档吗？", []string{"200万"}},
+		{"三者险一万元能选吗？", []string{"1万"}},
+		{"三者三百万元和五百万元各多少钱？", []string{"300万", "500万"}},
+		{"比较三者险三百万、四百万。", []string{"300万", "400万"}},
+	} {
+		var got []string
+		for _, pos := range spokenLimits(tc.text) {
+			got = append(got, canonicalLiabilityAmount(tc.text[pos[0]:pos[1]]))
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestPremiumAfterComparisonDoesNotTriggerUnsupportedLimit(t *testing.T) {
+	options := []string{"200万", "300万", "400万"}
+	var r liabilityRequest
+	r.hear("比较三者险三百万和四百万。", options)
+	r.hear("小翠？那我选三百万那档，就按一万零五百四十一元。", options)
+	if r.restricted || !reflect.DeepEqual(r.tiers, []string{"300万"}) {
+		t.Fatalf("failed to isolate the chosen tier from its premium: %+v", r)
+	}
+	r.hear("三者险三百万元和五百万元，一万零五百四十一元。", options)
+	if !r.restricted || !reflect.DeepEqual(r.tiers, []string{"300万", "500万"}) {
+		t.Fatalf("lost a real unsupported tier or included the premium: %+v", r)
+	}
+}
+
+func TestComparisonWithPremiumKeepsDecisionBoundary(t *testing.T) {
+	for _, tc := range []struct{ text, want string }{
+		{"我选四百万那档，就按1万2356元。", "400万"},
+		{"我选两百万，保费是9786块钱。", "200万"},
+		{"不选三百万，就按一万零五百元。", ""},
+		{"选三百万吗，就按一万零五百元？", ""},
+		{"选三百万，就按一万零五百元？", ""},
+		{"选三百万，就按四百万元。", ""},
+		{"选三百万，就按一万零五百元，其他怎么选？", ""},
+	} {
+		if got := spokenComparisonChoice(tc.text); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}

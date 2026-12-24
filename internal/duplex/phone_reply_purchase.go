@@ -22,8 +22,12 @@ var declinedChannel = regexp.MustCompile("(?:不想|不要|不用|不看|别|先
 // Authorizing self-service instructions never authorizes sending, adding a
 // contact or placing an order. These are checked even after a safe sentence.
 var checkoutPitch = regexp.MustCompile(
-	"服务通知|扫一扫|扫码|好友|加微|加(?:一下|上|下)?我|加.{0,6}(?:微信|企微)|关注|添加|发给|发送|发到|发过|发了|已发|" +
+	"服务通知|扫一扫|扫码|好友|加微|加(?:一下|上|下)?我|加.{0,6}(?:微信|企微)|关注|添加|发给|发送|发到|发过|发了|已发|发您|发你|发来的|" +
 		"(?:我|这边|稍后|马上|给您|给你).{0,12}(?:发|加[个一上下您你]|帮您(?:投保|下单|付款))")
+
+// Opening a channel alone does not tell the caller how to purchase. Keep
+// that introduction with its next step, even across streamed sentences.
+var checkoutNavigation = regexp.MustCompile(`(?i)^(?:那|您|你|请|可以|需要|只要|先|直接|只需|再|然后|这边)*(?:进入|打开|点开|登录|去|点进|登上)(?:手机上?的?|这个|那个|咱们的|您的)?(?:微信|小程序|app|报价小程序|投保页面|报价链接|链接|页面|公众号)(?:里|上|就行|一下)?$`)
 
 var emptyInvitation = regexp.MustCompile("^(?:您|你)?还(?:有|想)(?:哪儿|哪里|什么|其他|别的).{0,6}(?:了解|咨询|问)[的吗呢么]*$")
 

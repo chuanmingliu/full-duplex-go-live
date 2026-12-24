@@ -51,7 +51,7 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 	ts.lastResult = nil
 	p.calls[0] = revisionCall("{}")
 	task.Request.Arguments = []byte("{}")
-	for _, q := range []string{"我说多少钱？", "先按默认方案报个总价吧。"} {
+	for _, q := range []string{"我说多少钱？", "先按默认方案报个总价吧。", "我确认一下，你先按默认方案给我报个总价吧。"} {
 		p.turn.Transcript = q
 		if e.runningQuoteReply(p) == "" || e.quoteAckGrace(p) >= ackGrace {
 			t.Errorf("missed price-only task: %s", q)

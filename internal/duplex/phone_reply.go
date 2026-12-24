@@ -117,13 +117,14 @@ func (f *phoneReply) push(text string, final bool) string {
 			f.pending = ""
 			continue
 		}
-		if strings.ContainsRune("。！？；!?;\n", r) && !bareReply.MatchString(NormalizePhrase(f.pending)) {
+		navigation := f.purchase && boundary && checkoutNavigation.MatchString(NormalizePhrase(f.pending))
+		if !navigation && strings.ContainsRune("。！？；!?;\n", r) && !bareReply.MatchString(NormalizePhrase(f.pending)) {
 			f.document, f.checkout, f.claimNavigation = false, false, false
 		}
 		// An introductory condition has no independent meaning if its
 		// consequence is removed. Keep it attached to the next clause.
 		conditional := strings.ContainsRune("，,:：", r) && dependentLead.MatchString(strings.TrimSpace(f.pending))
-		if conditional {
+		if conditional || navigation {
 			f.lead += f.pending
 			f.conditional = true
 		} else if !f.sent && boundary && bareReply.MatchString(NormalizePhrase(f.pending)) {
@@ -141,7 +142,7 @@ func (f *phoneReply) push(text string, final bool) string {
 		}
 		f.pending = ""
 	}
-	if final && f.claimEcho(f.pending) {
+	if final && (f.claimEcho(f.pending) || (f.purchase && checkoutNavigation.MatchString(NormalizePhrase(f.pending)))) {
 		f.stopped = true
 	}
 	if final && f.conditional && NormalizePhrase(f.pending) == "" {

@@ -159,3 +159,27 @@ func TestCheckoutRepairResetsWithNewTopic(t *testing.T) {
 		t.Fatal("new question inherited prior steps or forgot refusal")
 	}
 }
+
+func TestCheckoutNeverLeavesOnlyChannelNavigation(t *testing.T) {
+	const question = "我说怎么，购买。"
+	const help = "您先打开微信，进入报价小程序核对投保信息，再按提示付款。"
+	for _, tc := range []struct{ reply, want string }{
+		{"您先打开微信，", checkoutSteps},
+		{"您先打开微信，我把链接发给您。", checkoutSteps},
+		{"您在微信里打开车险管家发您的报价小程序，核对保费。", checkoutSteps},
+		{"请先进入小程序。", checkoutSteps},
+		{"先点开报价链接", checkoutSteps},
+		{"您先打开微信。进入小程序核对保费后提交投保。", "您先打开微信。进入小程序核对保费后提交投保。"},
+		{help, help},
+	} {
+		f := newPhoneReply(blockChannelPitch(question), question)
+		var got string
+		for _, r := range tc.reply {
+			got += f.push(string(r), false)
+		}
+		got += f.finish(question, true)
+		if got != tc.want {
+			t.Errorf("input %q: got %q want %q", tc.reply, got, tc.want)
+		}
+	}
+}

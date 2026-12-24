@@ -45,10 +45,13 @@ func quoteReplyNote(messages []provider.Message) string {
 var waitingForQuote = regexp.MustCompile(`^(?:嗯嗯?|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?等(?:你|您)?(?:着|一下|结果|报价|一会儿)?|(?:报价|保费|结果)?(?:算好|出来|好|算完)(?:了吗|没|没有)|还要等多久)(?:啊|呢|吧|哈)?$`)
 
 func (e *Engine) waitingQuoteID(turn *Turn) string {
-	if turn == nil || e.tools == nil || !waitingForQuote.MatchString(NormalizePhrase(turn.Transcript)) {
+	if turn == nil || e.tools == nil {
 		return ""
 	}
-	return e.pendingQuoteID()
+	if waitingForQuote.MatchString(NormalizePhrase(turn.Transcript)) {
+		return e.pendingQuoteID()
+	}
+	return e.repeatedTotalTask(turn.Transcript)
 }
 
 func (e *Engine) pendingQuoteID() string {
