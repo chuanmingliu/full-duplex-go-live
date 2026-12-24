@@ -133,7 +133,11 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 	// For a single explicit limit on the two named riders, bind the tool's
 	// arguments to that caller selection. A model can otherwise pick a parent
 	// liability policy or omit one rider despite being routed to quote_total.
+	var choice map[string]any
 	if e.hasQuotedSelection() {
+		if e.unclearQuoteConsent(turn.Transcript) {
+			return call, revisionReply("awaiting_confirmation", clarifyQuoteReply, e.tools.quoteRevision)
+		}
 		text := NormalizePhrase(turn.Transcript)
 		if coverageLimitQuestion.MatchString(text) || holidaySubject.MatchString(text) {
 			return call, revisionReply("information_only", "这是保障咨询，待确认方案保持原样。回答保障问题，等待明确确认报价。", e.tools.quoteRevision)
@@ -148,7 +152,14 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 		if namesOnlyPairedRiders(turn.Transcript) && (e.tools.quoteRevision == nil || !e.tools.quoteRevision.NeedsMedical) {
 			return call, revisionReply("needs_limit", "先问清司机和乘客医保外用药要配哪个档位，收到具体额度后再登记。", e.tools.quoteRevision)
 		}
-		if limit := liabilityLimit(turn.Transcript); limit != "" && len(e.quoteSchema().Options["三者险"]) > 0 {
+		var clarify bool
+		choice, clarify = e.comparedLiabilityOption(turn.Transcript)
+		if clarify {
+			return call, revisionReply("information_only", clarifyComparison, e.tools.quoteRevision)
+		}
+		if choice != nil {
+			args.Config, args.Configs, args.Action, args.ID = choice, nil, "", ""
+		} else if limit := liabilityLimit(turn.Transcript); limit != "" && len(e.quoteSchema().Options["三者险"]) > 0 {
 			args.Config = map[string]any{"三者险": limit}
 			args.Configs, args.Action, args.ID = nil, "", ""
 			for _, request := range e.tools.unresolvedQuoteRequests {
@@ -317,7 +328,7 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 		if len(e.tools.unresolvedQuoteRequests) > 0 {
 			return call, revisionReply("unresolved_changes", "当前参数没有处理全部被打断的要求，请继续核对完整范围。", pending)
 		}
-		if pending == nil && len(args.Resolved) == 0 && !e.addingHolidayRider(turn.Transcript) {
+		if pending == nil && choice == nil && len(args.Resolved) == 0 && !e.addingHolidayRider(turn.Transcript) {
 			return call, ""
 		}
 		e.tools.quoteRevision = nil

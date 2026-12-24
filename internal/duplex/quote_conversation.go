@@ -23,6 +23,12 @@ func quoteReplyNote(messages []provider.Message) string {
 		text := NormalizePhrase(m.Content)
 		if latest {
 			latest = false
+			if checkoutQuestion(text) {
+				note = "直接说明客户自己如何投保或付款，按已知流程说清下一步。不要假设已发送链接，不承诺代办或发送，不邀请加好友，不把询问步骤当成添加微信的同意。有未完的解释就接着补完。"
+				if channelRefusal.MatchString(text) {
+					note += "只说明核对、提交和付款流程，不提微信、链接或页面。"
+				}
+			}
 			if strings.Contains(text, "差多少") || strings.Contains(text, "差额") || strings.Contains(text, "差价") || strings.Contains(text, "比较") || strings.Contains(text, "对比") {
 				note += "比较保费不改变已选方案。若客户已明确确认待比较范围，按工具要求提交该比较，不重复问还改什么。范围不清时只核对缺少的信息。"
 			}

@@ -51,6 +51,18 @@ func canonicalLiabilityAmount(amount string) string {
 	return strconv.Itoa(sum+digit) + "万"
 }
 
+// A shorthand choice is only meaningful within a comparison. Keep the
+// question punctuation: "选三百万的吧？" is not a decision.
+var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是[，, ]*)?|定)((?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
+
+func spokenComparisonChoice(text string) string {
+	match := comparisonChoice.FindStringSubmatch(strings.TrimSpace(text))
+	if match == nil {
+		return ""
+	}
+	return canonicalLiabilityAmount(match[1])
+}
+
 // Keep the customer's explicit liability request across short follow-ups.
 // Other products and riders have independent limits.
 type liabilityRequest struct {
@@ -77,6 +89,12 @@ func (r *liabilityRequest) hear(text string, options []string) {
 	}
 	// A question about an offered ceiling gives no permission to price it.
 	if strings.Contains(text, "最高") || strings.Contains(text, "上限") || strings.Contains(text, "能赔") || strings.Contains(text, "能保") {
+		return
+	}
+	if tier := spokenComparisonChoice(text); tier != "" {
+		if len(r.tiers) >= 2 && slices.Contains(r.tiers, tier) && slices.Contains(options, tier) {
+			*r = liabilityRequest{tiers: []string{tier}}
+		}
 		return
 	}
 	if !named && len(amounts) == 1 && !strings.Contains(text, "加") && !strings.Contains(text, "比") && !strings.Contains(text, "改") && !strings.Contains(text, "算") && !strings.Contains(text, "报") {

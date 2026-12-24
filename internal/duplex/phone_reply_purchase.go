@@ -1,0 +1,91 @@
+package duplex
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/chuanmingliu/golive/internal/provider"
+)
+
+// Permission to explain an operation is local to the caller's question.
+// A buying decision, pricing question or mention of an earlier order is
+// not permission to promote a checkout channel.
+const checkoutAction = "(?:购买|买|下单|投保|付款|支付|付钱|缴费|交费)"
+
+var checkoutHow = regexp.MustCompile(
+	"(?:怎么(?:样)?|咋|如何|怎样|[在从去到]?哪[儿里]?)(?:能|可以|才能|去|来|直接|在线|继续|办理|完成|进行|在(?:微信|小程序|app)[里上]?){0,3}" + checkoutAction +
+		"(?:这(?:个|份|款|套)?)?(?:方案|车险|保险|保单)?[啊呢呀嘛吗的哈]*$|" +
+		checkoutAction + "(?:的)?(?:流程|步骤|入口|方式|渠道|链接|怎么操作)")
+var checkoutDecline = regexp.MustCompile("不是(?:问|说|想问)(?:怎么|如何)" + checkoutAction + "|(?:不想|不考虑|不要|不用|先不|暂时不|不|别|取消)(?:再|继续|马上|现在)?" + checkoutAction)
+var declinedChannel = regexp.MustCompile("(?:不想|不要|不用|不看|别|先不|不加|不点|没空).{0,6}(?:微信|小程序|链接|页面|app)|(?:微信|小程序|链接|页面|app)(?:我)?(?:先|暂时)?不(?:看|用|加|点)|电话里(?:说|讲|聊|问)")
+
+// Authorizing self-service instructions never authorizes sending, adding a
+// contact or placing an order. These are checked even after a safe sentence.
+var checkoutPitch = regexp.MustCompile(
+	"服务通知|扫一扫|扫码|好友|加微|加(?:一下|上|下)?我|加.{0,6}(?:微信|企微)|关注|添加|发给|发送|发到|发过|发了|已发|" +
+		"(?:我|这边|稍后|马上|给您|给你).{0,12}(?:发|加[个一上下您你]|帮您(?:投保|下单|付款))")
+
+var emptyInvitation = regexp.MustCompile("^(?:您|你)?还(?:有|想)(?:哪儿|哪里|什么|其他|别的).{0,6}(?:了解|咨询|问)[的吗呢么]*$")
+
+func checkoutQuestion(text string) bool {
+	return checkoutHow.MatchString(text) && !checkoutDecline.MatchString(text)
+}
+
+// Read only the immutable request sent to this completion. Do not infer
+// consent from an assistant suggestion or from the selected skill.
+func (f *phoneReply) readHistory(messages []provider.Message) {
+	if !f.enabled {
+		return
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Role == provider.RoleAssistant && f.previous == "" {
+			f.previous = NormalizePhrase(m.Content)
+		}
+		if f.checkout && m.Role == provider.RoleUser {
+			text := NormalizePhrase(m.Content)
+			if declinedChannel.MatchString(text) {
+				f.checkout = false
+			}
+		}
+		if f.previous != "" && !f.checkout {
+			return
+		}
+	}
+}
+
+const checkoutSteps = "先核对车辆信息、险种和保费，确认无误后提交投保，再按提示付款。"
+
+func (f *phoneReply) fallback(input string) string {
+	text := NormalizePhrase(input)
+	if checkoutDecline.MatchString(text) {
+		return "好的。"
+	}
+	if f.purchase {
+
+		const clarify = "您是还没找到投保入口，还是到了付款这一步？"
+		switch {
+		case strings.HasSuffix(f.previous, NormalizePhrase(checkoutSteps)):
+			f.clarified = true
+			return clarify
+		case strings.HasSuffix(f.previous, NormalizePhrase(clarify)):
+			return "从您选好的报价方案进入投保，检查投保信息后再确认支付。"
+		default:
+			return checkoutSteps
+		}
+	}
+	f.clarified = true
+	reply := "您还有哪儿想了解的？"
+	if rejoined.MatchString(text) {
+		reply = "刚才哪一点需要我再说说？"
+	}
+	if strings.HasSuffix(f.previous, NormalizePhrase(reply)) {
+		if documentNamePattern.MatchString(text) {
+			return "您想确认能不能开具，还是想问办理步骤？"
+		}
+		return "刚才没答到您的问题，您想先确认哪一点？"
+	}
+	return reply
+}
+
+var documentNamePattern = regexp.MustCompile(documentName)

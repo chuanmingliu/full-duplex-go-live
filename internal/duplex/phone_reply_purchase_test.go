@@ -1,0 +1,145 @@
+package duplex
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/chuanmingliu/golive/internal/provider"
+)
+
+// Match what the speech pipeline receives, including callbacks that split
+// numbers or action words across token deltas.
+func TestPhonePurchaseInstructions(t *testing.T) {
+	const steps = "您可以点开报价链接，核对保额和保费，再确认投保。"
+	const online = "您可以在投保页面确认。"
+	const app = "您可以在微信里的报价小程序查看方案，再确认投保。"
+	const quote = "这套方案还没提交计算。"
+	for _, tc := range []struct{ input, reply, want string }{
+		{"那后面怎么购买？", steps, steps},
+		{"我说怎么购买。", app, app},
+		{"我问的是这份车险怎么买呀？", online, online},
+		{"那在哪里能投保？", online, online},
+		{"怎么在微信上购买？", app + "我马上把链接发给您。", app},
+		{"我不是问怎么购买，我问的是保费。", quote + steps, quote},
+		{"怎么付款？", "好的。" + steps, "好的。" + steps},
+		{"按这个方案，如何下单呢？", steps, steps},
+		{"我要在哪儿付款？", steps, steps},
+		{"怎么买？", online + "您再加一下我的微信。", online},
+		{"购买流程是什么？", online, online},
+		{"怎么购买？", online + "我给您发个链接。", online},
+		{"先别发链接，告诉我怎么购买。", "先核对险种。" + steps, "先核对险种。"},
+		{"保额是什么意思？", "保额是约定的保障额度。" + steps, "保额是约定的保障额度。"},
+		{"怎么买更划算？", "主要看您的保障需求。" + steps, "主要看您的保障需求。"},
+		{"已经购买了，怎么报案？", "请先联系保险公司。" + steps, "请先联系保险公司。"},
+		{"我不想购买了。", "好的。" + steps, "好的。"},
+		{"不用你先那么算的。", quote + "您要是想先看看报价，可以点开链接。", quote},
+		{"我先不看了。", quote + "如果您还有需要，那您可以打开小程序。", quote},
+		{"不用你先那么算的。", quote + "您要是想先看看报价，可以先核对保障。", quote + "您要是想先看看报价，可以先核对保障。"},
+	} {
+		for _, parts := range [][]string{{tc.reply}, strings.Split(tc.reply, "")} {
+			f := newPhoneReply(blockChannelPitch(tc.input), tc.input)
+			var got string
+			for _, p := range parts {
+				got += f.push(p, false)
+			}
+			got += f.finish(tc.input, true)
+			if got != tc.want {
+				t.Errorf("%q: got %q want %q", tc.input, got, tc.want)
+				break
+			}
+		}
+	}
+}
+
+func TestPhoneBlockedCheckoutRetainsQuestion(t *testing.T) {
+	const correction = "我说怎么购买。"
+	var history []provider.Message
+	for _, answer := range []string{"我给您发个链接。", "您再加一下我的微信。", "您还有哪儿想了解的？", "我给您发个链接。"} {
+		f := newPhoneReply(blockChannelPitch(correction), correction)
+		f.readHistory(history)
+		got := ""
+		for _, r := range answer {
+			got += f.push(string(r), false)
+		}
+		got += f.finish(correction, true)
+		if got == "" || strings.Contains(got, "还有哪儿") || strings.Contains(got, "发") || strings.Contains(got, "微信") {
+			t.Errorf("blocked %q yielded %q", answer, got)
+		}
+		if len(history) > 0 && history[len(history)-1].Content == got {
+			t.Errorf("repeated reply %q", got)
+		}
+		if f.clarified != strings.Contains(got, "？") {
+			t.Errorf("clarification status lost for %q", got)
+		}
+		history = append(history, provider.Message{Role: provider.RoleUser, Content: correction}, provider.Message{Role: provider.RoleAssistant, Content: got})
+	}
+}
+
+func TestPhoneBlockedQuestionHistory(t *testing.T) {
+	const question = "那电子发票能开吗？"
+	const pitch = "您微信里查看。"
+	f := newPhoneReply(true, question)
+	first := f.push(pitch, false) + f.finish(question, true)
+	g := newPhoneReply(true, question)
+	g.readHistory([]provider.Message{{Role: provider.RoleAssistant, Content: first}, {Role: provider.RoleUser, Content: question}})
+	second := g.push(pitch, false) + g.finish(question, true)
+	if first == second || !g.clarified || !strings.Contains(second, "开具") {
+		t.Fatalf("repeat clarification %q followed by %q", first, second)
+	}
+	f = newPhoneReply(true, "怎么购买？")
+	f.readHistory([]provider.Message{{Role: provider.RoleUser, Content: "我不想加微信。"}})
+	got := f.push("您可以在微信里购买。", false) + f.finish("怎么购买？", true)
+	if strings.Contains(got, "微信") || !strings.Contains(got, "投保") {
+		t.Fatalf("did not respect earlier refusal: %q", got)
+	}
+	for _, q := range []string{question, "我说怎么购买。"} {
+		f = newPhoneReply(true, q)
+		if got := f.push("我给您发个链接。", false) + f.finish(q, false); got != "" {
+			t.Fatalf("unexpected reply during existing tool operation %q", got)
+		}
+	}
+}
+
+func TestPhonePurchasePrompt(t *testing.T) {
+	for _, tc := range []struct {
+		question string
+		want     bool
+	}{
+		{"那后面怎么购买？", true},
+		{"我说怎么购买。", true},
+		{"在哪里能付款？", true},
+		{"怎么买才划算？", false},
+		{"我不买。", false},
+		{"三者险可以赔什么？", false},
+	} {
+		msgs := []provider.Message{{Role: provider.RoleUser, Content: "怎么下单？"}, {Role: provider.RoleAssistant, Content: "您可以核对方案。"}, {Role: provider.RoleUser, Content: tc.question}}
+		note := quoteReplyNote(msgs)
+		if strings.Contains(note, "不引导操作") == tc.want || (tc.want && !strings.Contains(note, "不承诺")) {
+			t.Errorf("%s: %q", tc.question, note)
+		}
+	}
+}
+
+func TestPhoneIncompleteConditionalAndContactPitch(t *testing.T) {
+	for _, tc := range []struct {
+		input, reply, want string
+		needs              bool
+	}{
+		{"先不调整。", "先核对信息。您要是先看看报价，", "先核对信息。", true},
+		{"先不调整。", "好的。您要是先看看报价，", "", false},
+		{"明白了。", "好的。好的。", "好的。", true},
+		{"我说怎么买？", "请在微信加我，我把报价单发给您。", "", false},
+		{"怎么购买？", "加一下我，给您安排。", "", false},
+		{"怎么买？", "如果信息都正确，提交后按提示支付。", "如果信息都正确，提交后按提示支付。", true},
+	} {
+		f := newPhoneReply(true, tc.input)
+		var got string
+		for _, r := range tc.reply {
+			got += f.push(string(r), false)
+		}
+		got += f.finish(tc.input, tc.needs)
+		if got != tc.want {
+			t.Errorf("%s: got %q want %q", tc.reply, got, tc.want)
+		}
+	}
+}

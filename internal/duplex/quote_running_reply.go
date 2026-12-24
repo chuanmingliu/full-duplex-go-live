@@ -1,0 +1,71 @@
+package duplex
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// This classifies speech after a successful dispatch. It never authorizes
+// pricing. The ordinary consent and revision checks run before submission.
+var onlyConfirming = regexp.MustCompile(`^(?:嗯|那|好|对|好的|行|可以|就)*(?:没有(?:别的|其他)?(?:要)?(?:调整|改动|改的)?了?|不用(?:再)?(?:改|调整)了?|其他(?:都)?不变|确认|这样|按(?:这个|刚才的?|原来|上面|[0-9一二两三四五六七八九十百千]+万)(?:方案)?)(?:就|按(?:这个|刚才的?|[0-9一二两三四五六七八九十百千]+万)(?:方案)?|重新|再|直接|给我|帮我|算|报|一下|个|总价|报价|保费|吧|就行)*$`)
+
+// Most prefetched results are immediate. Give them priority, then recheck
+// the task after the timer before committing any speech. Configured scripts,
+// mixed requests and model-generated explanations keep their normal grace.
+func (e *Engine) quoteAckGrace(p *pendingResponse) time.Duration {
+	if e.runningQuoteReply(p) != "" {
+		return 80 * time.Millisecond
+	}
+	return ackGrace
+}
+
+func (e *Engine) runningQuoteReply(p *pendingResponse) string {
+	if !p.generatedAck || p.scripted != "" || p.turn == nil || len(p.calls) != 1 ||
+		p.calls[0].Name != "quote_total" || !e.confirmsQuoteRevisions() ||
+		e.waitingAnswer != nil || e.obligations.pending() {
+		return ""
+	}
+	t, ts := p.turn, e.tools
+	task := ts.tasks[p.scriptedTask]
+	if task == nil || task.Cancelled() || task.ID != ts.quoteTaskID ||
+		ts.quoteTaskRevision != ts.quoteRevisionSerial || ts.quoteRevision != nil ||
+		ts.origins[task.ID].turnID != t.ID || len(ts.unresolvedQuoteRequests) > 0 ||
+		t.interruption != nil || t.separateRecovery || t.Dead() || t.Transcript == "" {
+		return ""
+	}
+	_, version := e.memorySnapshot()
+	if task.Request.MemoryVersion != version || task.Request.QuotePlanVersion != e.quotePlanVersion("quote_total") {
+		return ""
+	}
+	t.mu.Lock()
+	spoke := strings.TrimSpace(t.Response) != ""
+	t.mu.Unlock()
+	if spoke {
+		return ""
+	}
+	text := NormalizePhrase(t.Transcript)
+	if checkoutQuestion(text) && !explanationCue.MatchString(text) {
+		return checkoutSteps
+	}
+	if !confirmedQuoteCall(p.calls[0]) || !onlyConfirming.MatchString(text) || strings.ContainsAny(t.Transcript, "?？") {
+		return ""
+	}
+	var args struct {
+		Configs []map[string]any
+		Config  map[string]any
+	}
+	if json.Unmarshal(task.Request.Arguments, &args) != nil {
+		return ""
+	}
+	switch {
+	case len(args.Configs) > 1:
+		return "我在分别核算这几档的保费。"
+	case len(args.Config) > 1:
+		return "我把刚才确认的几项一起算进去。"
+	case len(args.Config) == 1:
+		return "我在按调整后的方案重新核价。"
+	}
+	return ""
+}

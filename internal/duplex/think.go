@@ -298,6 +298,10 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 		asyncRecall:  e.workingMemoryRecall.registration.Enabled,
 	}
 
+	if !front && reason == "tool_result" && turn.quotePrompt != "" {
+		job.directReply = turn.quotePrompt
+	}
+
 	if !front && e.userPrompt.Enabled && strings.TrimSpace(turn.Transcript) != "" && turn.waitingTask == "" {
 		job.userPrompt = &tools.UserPromptInput{
 			CallerText: strings.TrimSpace(turn.Transcript), WechatAdded: e.wechatAdded,
@@ -652,6 +656,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	guard := e.streamingGuard.Stream()
 	filter := newPhoneReply(job.blockPitch, turn.originalRequest())
+	filter.readHistory(req.Messages)
 	emitText := func(text string) {
 		if text == "" {
 			return
@@ -755,10 +760,11 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	turn.AppendResponse(text[fixedBytes:])
 	if !failed && len(calls) == 0 && turn.combined == nil && !turn.Scripted && !turn.QuoteResult {
 		turn.mu.Lock()
-		turn.finalAnswer = true
+		turn.finalAnswer = !filter.clarified
 		turn.mu.Unlock()
 	}
 	e.log.Debug("think: backend complete",
+		"reply_filtered", filter.stopped, "clarification", filter.clarified,
 		"turn", turn.ID,
 		"chars", len([]rune(text)),
 		"tool_calls", len(calls),
@@ -1030,7 +1036,7 @@ func (e *Engine) startContinuation(p *pendingResponse) {
 			ts.ackGraceStarted = map[string]bool{}
 		}
 		ts.ackGraceStarted[p.scriptedTask] = true
-		grace := ackGrace
+		grace := e.quoteAckGrace(p)
 		time.AfterFunc(grace, func() { e.post(func() { e.sayAck(p) }) })
 		return
 	}
@@ -1042,14 +1048,19 @@ func (e *Engine) startContinuation(p *pendingResponse) {
 }
 
 func (e *Engine) resumeToolSpeech(p *pendingResponse) {
+	prompt := e.quotePromptReply(p)
+	if p.generatedAck {
+		prompt = e.runningQuoteReply(p)
+	}
 	turn := e.tracker.Begin("", false)
+	turn.quotePrompt = prompt
 	turn.skillScope = skillScope(p.turn)
 	turn.DelegationID = p.delegationID
 	turn.originRequest = p.turn.originalRequest()
 	turn.continuationOrigin = taskOriginFromTurn(p.turn)
 	if p.generatedAck {
 		// A generated wait reply can include an independent explanation.
-		turn.ackOnly = !explanationCue.MatchString(turn.originRequest)
+		turn.ackOnly = !explanationCue.MatchString(turn.originRequest) && !checkoutQuestion(NormalizePhrase(turn.originRequest))
 		turn.waitingTask = p.scriptedTask
 	}
 	e.specTurn = nil

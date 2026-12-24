@@ -21,6 +21,50 @@ func liabilityLimit(text string) string {
 	return spokenMedicalValue(match[1])
 }
 
+// Resolve an elliptical choice against the actual staged or quoted variants.
+// An identity question leaves the comparison intact. A new coverage topic
+// clears requestedLiability, so a rider limit cannot select a main policy.
+func (e *Engine) comparedLiabilityOption(text string) (selected map[string]any, clarify bool) {
+	tiers := e.requestedLiability.tiers
+	if len(tiers) == 0 || !strings.ContainsAny(text, "选定") || strings.Contains(text, "三者") || !liabilityAmount.MatchString(text) {
+		return nil, false
+	}
+	var comparison struct{ Configs []map[string]any }
+	if pending := e.tools.quoteRevision; pending != nil {
+		comparison.Configs = pending.Configs
+	} else if last := e.tools.lastResult; last != nil && last.Tool.Name == "quote_total" {
+		if json.Unmarshal(last.Request.Arguments, &comparison) != nil {
+			return nil, false
+		}
+	}
+	if len(comparison.Configs) < 2 {
+		return nil, false
+	}
+	tier := spokenComparisonChoice(text)
+	if tier == "" || !slices.Contains(tiers, tier) || !slices.Contains(e.liabilityOptions(), tier) {
+		return nil, true
+	}
+	for _, option := range comparison.Configs {
+		if option["三者险"] == tier {
+			if selected != nil {
+				return nil, true // two variants with this limit need clarification
+			}
+			selected = option
+		}
+	}
+	return selected, selected == nil
+}
+
+const clarifyComparison = "尚未明确选中唯一方案。按来电人的问题回答或核实要选哪一档，保留原方案，不登记、不确认、不计算。"
+
+var uncertainQuoteReply = regexp.MustCompile(`^不用(?:你|您)?先(?:那么|这么|那样|这样)算(?:的|了)?$`)
+
+const clarifyQuoteReply = "刚才的回答可能表示不用再改，也可能表示先不算。保留待确认方案，不提交、不取消。只核实一句：您是想按刚才的方案算，还是先不算？"
+
+func (e *Engine) unclearQuoteConsent(text string) bool {
+	return e.tools.quoteRevision != nil && uncertainQuoteReply.MatchString(NormalizePhrase(text)) && e.askedForMoreQuoteChanges(text)
+}
+
 var quoteApproval = regexp.MustCompile(`^(?:(?:嗯|呃|对|好)[，。！!、 ]*)*(?:没有(?:了|其他要(?:改|调整)的)?|就这样吧|(?:你|您)?(?:先|直接)?算(?:一下)?吧|确认报价)[。！! ]*$`)
 
 const holidayRider = "假日三者翻倍险"
@@ -73,7 +117,10 @@ func (e *Engine) applyQuoteTurnPolicy(turn *Turn, req *provider.LLMRequest) {
 	force := false
 	pending := e.tools.quoteRevision
 	pairedLimit := e.pairedRiderLimit(text)
+	choice, clarifyChoice := e.comparedLiabilityOption(text)
 	switch {
+	case e.unclearQuoteConsent(text):
+		note = clarifyQuoteReply
 	case coverageLimitQuestion.MatchString(NormalizePhrase(text)):
 		note = coverageAnswer
 	case e.partialQuoteChanges(text) != nil:
@@ -94,6 +141,11 @@ func (e *Engine) applyQuoteTurnPolicy(turn *Turn, req *provider.LLMRequest) {
 		}
 	case pending != nil && pending.TurnID != turn.ID && len(e.tools.unresolvedQuoteRequests) == 0 && e.callerApprovesQuote(text, pending):
 		note = "来电人明确确认刚才已登记的范围。现在调用 quote_total，revision_action=confirm，revision_id=" + pending.ID + "。只在工具接受任务后说正在计算。"
+		force = true
+	case clarifyChoice:
+		note = clarifyComparison
+	case choice != nil:
+		note = "来电人从刚才比较的方案中选了三者险" + choice["三者险"].(string) + "这一档。用 quote_total 只登记选中的方案，保留其他保障，等待后续确认，不再比较。"
 		force = true
 	case liabilityLimit(text) != "" && slices.Contains(e.quoteSchema().Options["三者险"], liabilityLimit(text)):
 		note = "来电人明确选择三者险" + liabilityLimit(text) + "。现在用 quote_total 登记这项变更，复述待确认范围，等待后续确认。"
@@ -138,9 +190,10 @@ func (e *Engine) callerApprovesQuote(text string, pending *pendingQuoteRevision)
 
 // A short "没有" is consent only in response to the no-more-changes question.
 func (e *Engine) quoteApprovalInContext(text string) bool {
-	if !strings.Contains(text, "没有") {
-		return true
-	}
+	return !strings.Contains(text, "没有") || e.askedForMoreQuoteChanges("")
+}
+
+func (e *Engine) askedForMoreQuoteChanges(current string) bool {
 	for i := len(e.history) - 1; i >= 0; i-- {
 		msg := e.history[i]
 		switch msg.Role {
@@ -151,6 +204,11 @@ func (e *Engine) quoteApprovalInContext(text string) bool {
 					strings.ContainsAny(msg.Content, "改调")
 			}
 		case provider.RoleUser:
+			// onServerCalls records this turn before the revision guard runs.
+			if current != "" && strings.TrimSpace(msg.Content) == strings.TrimSpace(current) {
+				current = ""
+				continue
+			}
 			return false
 		}
 	}

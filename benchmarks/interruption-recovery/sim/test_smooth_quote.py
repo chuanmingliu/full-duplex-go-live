@@ -35,3 +35,13 @@ class SmoothQuoteTest(unittest.TestCase):
         self.assertTrue(close["require_remote_speaking"])
         self.assertIn("忙", close["text"])
         self.assertNotIn("继续", close["text"])
+
+    def test_purchase_question_precedes_channel_suggestions(self):
+        scenario = self.load("purchase-check")
+        repair, = scenario["actions"]
+        self.assertIn("怎么购买", scenario["greeting"])
+        self.assertIn("怎么购买", repair["text"])
+        for word in ("微信", "小程序", "链接", "页面"):
+            self.assertNotIn(word, scenario["greeting"] + repair["text"])
+        self.assertEqual(repair["trigger"], "connected")
+        self.assertFalse(scenario["hangup_after_goal"])

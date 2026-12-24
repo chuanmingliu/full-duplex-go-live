@@ -25,7 +25,7 @@ var documentProcedure = regexp.MustCompile(documentName + ".{0,6}" + documentHow
 // and a previous sales suggestion are not requests from the caller.
 func blockChannelPitch(input string) bool {
 	text := NormalizePhrase(input)
-	if channelRefusal.MatchString(text) {
+	if channelRefusal.MatchString(text) || checkoutQuestion(text) || checkoutDecline.MatchString(text) {
 		return true
 	}
 	if documentProcedure.MatchString(text) && !documentPitch.MatchString(text) {
@@ -41,8 +41,13 @@ type phoneReply struct {
 	comparison  *spokenComparison
 	enabled     bool
 	document    bool
+	purchase    bool // explicit question about how to place an order
+	checkout    bool // self-service steps still allowed in this sentence
+	previous    string
+	clarified   bool
 	pending     string
 	lead        string
+	conditional bool
 	sent        bool
 	stopped     bool
 	afterClause bool
@@ -53,6 +58,8 @@ func newPhoneReply(enabled bool, input string) phoneReply {
 	if enabled {
 		text := NormalizePhrase(input)
 		f.comparison = simpleSpokenComparison(input)
+		f.purchase = checkoutQuestion(text)
+		f.checkout = f.purchase && !channelRefusal.MatchString(text)
 		f.document = !channelRefusal.MatchString(text) && documentProcedure.MatchString(text)
 	}
 	return f
@@ -63,7 +70,8 @@ func newPhoneReply(enabled bool, input string) phoneReply {
 var documentLead = regexp.MustCompile("^(?:电$|电子|发$|发票|保$|保单|凭$|凭证|收据)")
 var bareDocument = regexp.MustCompile("^(?:电子|纸质)?" + documentName + "$")
 
-var channelLead = regexp.MustCompile(`^(承|投|A|a|您|你|那|可|在|打|点|看|我|这|咱|方|先|直|通|稍|如|请|报|加|进|去|手|有|也|然|到|按|收|还|让|从|现|扫|服|链|企|微|小|具|最|以|页|好|嗯|行|明|知|是|对)`)
+var channelLead = regexp.MustCompile(`^(假|若|要|承|投|A|a|您|你|那|可|在|打|点|看|我|这|咱|方|先|直|通|稍|如|请|报|加|进|去|手|有|也|然|到|按|收|还|让|从|现|扫|服|链|企|微|小|具|最|以|页|好|嗯|行|明|知|是|对)`)
+var dependentLead = regexp.MustCompile("^(?:那|您|你|咱们|这边|嗯)*(?:要是|如果|假如|若是|若想)")
 var bareReply = regexp.MustCompile(`^(嗯嗯?|好[的吧]?|行|对|明白了?|知道了|是的|可以)+$`)
 var rejoined = regexp.MustCompile(`^(嗯|我|还|在的|在听|能听见|听得见)+$`)
 
@@ -77,7 +85,8 @@ func (f *phoneReply) push(text string, final bool) string {
 	var out strings.Builder
 	for _, r := range text {
 		f.pending += string(r)
-		if channelWords.MatchString(f.pending) && (!f.document || documentPitch.MatchString(f.pending)) {
+		if (f.purchase && (checkoutPitch.MatchString(f.pending) || emptyInvitation.MatchString(f.pending))) ||
+			(!f.checkout && channelWords.MatchString(f.pending) && (!f.document || documentPitch.MatchString(f.pending))) {
 			f.pending = ""
 			f.stopped = true
 			break
@@ -91,22 +100,38 @@ func (f *phoneReply) push(text string, final bool) string {
 		// After the first clause the synthesizer can already be playing.
 		// Buffer the next clause across deltas so an app name late in a
 		// sentence cannot slip out in separate chunks.
-		if !boundary && ((f.afterClause && len(f.pending) < 144) || (len(f.pending) < 48 && (channelLead.MatchString(f.pending) || documentLead.MatchString(f.pending)))) {
+		holdClause := (f.afterClause || f.purchase || f.lead != "") && len(f.pending) < 144
+		holdLead := len(f.pending) < 48 && (channelLead.MatchString(f.pending) || documentLead.MatchString(f.pending))
+		if !boundary && (holdClause || holdLead) {
 			continue
 		}
-		if f.document && strings.ContainsRune("。！？；!?;\n", r) {
-			f.document = false
+		if strings.ContainsRune("。！？；!?;\n", r) && !bareReply.MatchString(NormalizePhrase(f.pending)) {
+			f.document, f.checkout = false, false
 		}
-		if !f.sent && boundary && (bareReply.MatchString(NormalizePhrase(f.pending)) || bareDocument.MatchString(NormalizePhrase(f.pending))) {
-			f.lead = f.pending
+		// An introductory condition has no independent meaning if its
+		// consequence is removed. Keep it attached to the next clause.
+		conditional := strings.ContainsRune("，,:：", r) && dependentLead.MatchString(strings.TrimSpace(f.pending))
+		if conditional {
+			f.lead += f.pending
+			f.conditional = true
+		} else if !f.sent && boundary && bareReply.MatchString(NormalizePhrase(f.pending)) {
+			if f.lead == "" {
+				f.lead = f.pending
+			}
+		} else if !f.sent && boundary && bareDocument.MatchString(NormalizePhrase(f.pending)) {
+			f.lead += f.pending
 		} else {
 			out.WriteString(f.lead)
 			out.WriteString(f.pending)
-			f.lead = ""
+			f.lead, f.conditional = "", false
 			f.sent = true
 			f.afterClause = boundary
 		}
 		f.pending = ""
+	}
+	if final && f.conditional && NormalizePhrase(f.pending) == "" {
+		// Generation can stop right after a comma, including on tool use.
+		f.stopped = true
 	}
 	if final && !f.stopped {
 		out.WriteString(f.lead)
@@ -123,11 +148,9 @@ func (f *phoneReply) finish(input string, needsReply bool) string {
 	if !f.enabled || f.sent || !needsReply {
 		return tail
 	}
-	if rejoined.MatchString(NormalizePhrase(input)) && (f.stopped || bareReply.MatchString(NormalizePhrase(tail))) {
-		return "刚才哪一点需要我再说说？"
-	}
-	if f.stopped {
-		return "您还有哪儿想了解的？"
+	if f.stopped || (rejoined.MatchString(NormalizePhrase(input)) && bareReply.MatchString(NormalizePhrase(tail))) ||
+		(f.purchase && (tail == "" || bareReply.MatchString(NormalizePhrase(tail)))) {
+		return f.fallback(input)
 	}
 	return tail
 }

@@ -87,6 +87,7 @@ type Turn struct {
 	waitingTask string
 	// Loop-owned, set only when this caller request has reached the revision tool.
 	quoteRevisionHandled bool
+	quotePrompt          string // validated readback for this tool continuation only
 
 	// Transcript is the user text this revision was generated from.
 	Transcript string

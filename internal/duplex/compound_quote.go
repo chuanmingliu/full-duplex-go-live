@@ -39,6 +39,9 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if !ok || !tool.Async {
 		return false
 	}
+	if e.joinPriceFragment(text) {
+		return true
+	}
 	tier, question := quoteAndQuestion(text)
 	var args string
 	switch {
