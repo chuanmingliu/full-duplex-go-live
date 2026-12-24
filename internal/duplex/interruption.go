@@ -34,6 +34,9 @@ func (e *Engine) interruptionSnapshot() *live.InterruptionContext {
 		return nil
 	}
 	request := turn.questionPrefix + turn.originalRequest()
+	if e.closedQuoteAck(turn, request) {
+		return nil
+	}
 	turn.mu.Lock()
 	draft := turn.streamingDraft
 	if draft == "" {

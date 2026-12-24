@@ -22,7 +22,7 @@ var declinedChannel = regexp.MustCompile("(?:不想|不要|不用|不看|别|先
 // Authorizing self-service instructions never authorizes sending, adding a
 // contact or placing an order. These are checked even after a safe sentence.
 var checkoutPitch = regexp.MustCompile(
-	"服务通知|扫一扫|扫码|好友|加微|加(?:一下|上|下)?我|加.{0,6}(?:微信|企微)|关注|添加|发给|发送|发到|发过|发了|已发|发您|发你|发来的|" +
+	"服务通知|扫一扫|扫码|好友|加微|加(?:一下|上|下)?我|加.{0,6}(?:微信|企微)|关注|添加|发给|发送|发到|发过|发了|已发|发您|发你|发来的|发的.{0,6}(?:报价|投保|产品|链接|小程序)|已经?收到.{0,6}(?:报价|链接|小程序)|" +
 		"(?:我|这边|稍后|马上|给您|给你).{0,12}(?:发|加[个一上下您你]|帮您(?:投保|下单|付款))")
 
 // Opening a channel alone does not tell the caller how to purchase. Keep

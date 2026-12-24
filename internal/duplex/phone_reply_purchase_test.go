@@ -165,6 +165,10 @@ func TestCheckoutNeverLeavesOnlyChannelNavigation(t *testing.T) {
 	const help = "您先打开微信，进入报价小程序核对投保信息，再按提示付款。"
 	for _, tc := range []struct{ reply, want string }{
 		{"您先打开微信，", checkoutSteps},
+		{"您在微信里打开车险管家发的产品报价链接，进去后按页面提示核对保障和保费，再提交就行。", checkoutSteps},
+		{"您先在微信里点开车险管家发的那份报价链接，核对后付款。", checkoutSteps},
+		{"您已经收到报价链接了，点开支付。", checkoutSteps},
+		{"如果您收到了报价链接，可以先核对险种再提交投保。", "如果您收到了报价链接，可以先核对险种再提交投保。"},
 		{"您先打开微信，我把链接发给您。", checkoutSteps},
 		{"您在微信里打开车险管家发您的报价小程序，核对保费。", checkoutSteps},
 		{"请先进入小程序。", checkoutSteps},

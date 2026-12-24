@@ -67,3 +67,29 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 		t.Fatal("waiting speech after completion")
 	}
 }
+
+func TestPlayedQuoteDoesNotResumeAnInterruptedAcknowledgment(t *testing.T) {
+	for _, tc := range []struct {
+		input    string
+		complete bool
+		resume   bool
+	}{
+		{"没有其他调整。", true, false},
+		{"好的，那就不改了。", true, false},
+		{"没有其他调整。", false, true},
+		{"没有其他调整，重新报个总价。", true, true},
+		{"没有其他调整，车损保什么？", true, true},
+		{"没有其他调整吗？", true, true},
+	} {
+		e, task, _, turn := coalescedQuote(t)
+		e.opts.Cfg.Duplex.InterruptionRecovery = true
+		delete(e.tools.tasks, task.ID)
+		e.tools.lastResult = task
+		e.tools.lastResultComplete = tc.complete
+		turn.Transcript = tc.input
+		turn.AppendResponse("好嘞，那就按这个方案。")
+		if got := e.interruptionSnapshot() != nil; got != tc.resume {
+			t.Errorf("%q played=%t: got resume=%t", tc.input, tc.complete, got)
+		}
+	}
+}

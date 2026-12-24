@@ -1,7 +1,9 @@
 package duplex
 
 import (
+	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/chuanmingliu/golive/internal/provider"
@@ -44,12 +46,39 @@ func quoteReplyNote(messages []provider.Message) string {
 // finish with a change, a cancellation or a separate question.
 var waitingForQuote = regexp.MustCompile(`^(?:嗯嗯?|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?等(?:你|您)?(?:着|一下|结果|报价|一会儿)?|(?:报价|保费|结果)?(?:算好|出来|好|算完)(?:了吗|没|没有)|还要等多久)(?:啊|呢|吧|哈)?$`)
 
+// Waiting for an existing callback does not ask for a new calculation.
+// A stated number of prices must agree with the submitted comparison.
+var waitForDelivery = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?等(?:你|您)(?:给我|帮我)?(?:报|说|告诉我)(?:一下)?(?:这)?(?:([两二三四五六七八九2-9])(?:个|档|份)的?)?(?:价格|报价|结果|保费|总价)|(?:你|您)?(?:算好|算完|核算好)(?:了|后|以后)?(?:就|再)?(?:告诉我|通知我|跟我说)(?:一声|一下|结果|价格)?)(?:啊|呢|吧|哈)?$`)
+
+func (e *Engine) quoteWaitTask(text string) string {
+	text = NormalizePhrase(text)
+	wait := waitForDelivery.FindStringSubmatch(text)
+	if wait == nil && !waitingForQuote.MatchString(text) {
+		return ""
+	}
+	task := e.currentQuoteTask()
+	if task == nil {
+		return ""
+	}
+	if wait != nil && wait[1] != "" {
+		var request struct{ Configs []json.RawMessage }
+		if json.Unmarshal(task.Request.Arguments, &request) != nil {
+			return ""
+		}
+		count := len(request.Configs)
+		if count < 2 || count > 9 || (wait[1] != strconv.Itoa(count) && wait[1] != string([]rune("零一二三四五六七八九")[count]) && !(count == 2 && wait[1] == "两")) {
+			return ""
+		}
+	}
+	return task.ID
+}
+
 func (e *Engine) waitingQuoteID(turn *Turn) string {
 	if turn == nil || e.tools == nil {
 		return ""
 	}
-	if waitingForQuote.MatchString(NormalizePhrase(turn.Transcript)) {
-		return e.pendingQuoteID()
+	if id := e.quoteWaitTask(turn.Transcript); id != "" {
+		return id
 	}
 	return e.repeatedTotalTask(turn.Transcript)
 }
@@ -75,7 +104,7 @@ func (e *Engine) pendingQuoteID() string {
 // Read this on the engine loop. Do not borrow the LLM's interpretation of
 // an earlier price when a different calculation is still in progress.
 func (e *Engine) quoteStatusReply(turn *Turn) string {
-	if turn == nil || turn.interruption != nil {
+	if turn == nil || (turn.interruption != nil && !turn.separateRecovery) {
 		return ""
 	}
 	id := e.waitingQuoteID(turn)

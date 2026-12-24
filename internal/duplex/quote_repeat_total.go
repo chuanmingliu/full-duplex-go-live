@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/chuanmingliu/golive/internal/tools"
 )
 
 // A repeated request for the total of one specific limit is not a new
@@ -18,24 +20,16 @@ var totalSeparators = strings.NewReplacer("，", "", ",", "", " ", "")
 
 // Use the immutable inputs of the current operation, never the previous
 // quote, a recalled price, or the model's description of what's running.
-func (e *Engine) repeatedTotalTask(text string) string {
-	if !strings.Contains(text, "万") {
-		return ""
-	}
+func (e *Engine) currentQuoteTask() *tools.Task {
 	ts := e.tools
 	id := e.pendingQuoteID()
 	if id == "" || ts.quoteRevision != nil || ts.quoteTaskRevision != ts.quoteRevisionSerial || (ts.quoteTaskID != "" && ts.quoteTaskID != id) || len(ts.unresolvedQuoteRequests) != 0 {
-		return ""
-	}
-	text = strings.TrimSpace(strings.TrimRight(text, "。！!？? "))
-	match := repeatPlanTotal.FindStringSubmatch(totalSeparators.Replace(text))
-	if match == nil {
-		return ""
+		return nil
 	}
 	task := ts.tasks[id]
 	if task == nil {
 		if !e.hasQueuedQuoteResult(id) {
-			return ""
+			return nil
 		}
 		for _, d := range ts.deliveries {
 			if d.task != nil && d.task.ID == id {
@@ -45,10 +39,26 @@ func (e *Engine) repeatedTotalTask(text string) string {
 		}
 	}
 	if task == nil || task.Tool.Name != "quote_total" || task.Request.QuotePlanVersion != e.quotePlanVersion("quote_total") || task.Request.QuoteBaseDefault != ts.quoteBaseDefault {
-		return ""
+		return nil
 	}
 	memory, version := e.memorySnapshot()
 	if task.Request.MemoryVersion != version && !quoteInputsUnchanged(task, memory) {
+		return nil
+	}
+	return task
+}
+
+func (e *Engine) repeatedTotalTask(text string) string {
+	if !strings.Contains(text, "万") {
+		return ""
+	}
+	text = strings.TrimSpace(strings.TrimRight(text, "。！!？? "))
+	match := repeatPlanTotal.FindStringSubmatch(totalSeparators.Replace(text))
+	if match == nil {
+		return ""
+	}
+	task := e.currentQuoteTask()
+	if task == nil {
 		return ""
 	}
 	var args struct {
@@ -70,7 +80,7 @@ func (e *Engine) repeatedTotalTask(text string) string {
 	if limit != canonicalLiabilityAmount(match[1]) {
 		return ""
 	}
-	return id
+	return task.ID
 }
 
 // A price-only wait can be interrupted before the final ASR turn or before

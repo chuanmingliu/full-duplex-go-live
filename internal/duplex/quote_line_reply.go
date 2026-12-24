@@ -65,6 +65,7 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 		return ""
 	}
 	if reply := e.pendingQuoteDirection(turn); reply != "" {
+		turn.ackOnly = true
 		return reply
 	}
 	if reply := e.deductibleReply(turn); reply != "" {
@@ -79,12 +80,21 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 		}
 		return "这份方案的总价还在核算。"
 	}
-	if turn.interruption != nil {
+	if turn.interruption != nil && !turn.separateRecovery {
 		return ""
+	}
+	// A result may become ready during speculative generation. Never
+	// reopen the draft to answer a wait-only request.
+	if id := e.quoteWaitTask(turn.Transcript); id != "" && e.tools.tasks[id] == nil {
+		turn.ackOnly = true
+		return "核算结果到了。"
 	}
 	if reply := e.quoteStatusReply(turn); reply != "" {
 		turn.ackOnly = true
 		return reply
+	}
+	if turn.interruption != nil {
+		return ""
 	}
 	ts := e.tools
 	t := ts.lastResult

@@ -39,7 +39,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if !ok || !tool.Async {
 		return false
 	}
-	if e.joinPriceFragment(text) {
+	if e.joinReadyQuoteWait(text) || e.joinPriceFragment(text) {
 		return true
 	}
 	tier, question := quoteAndQuestion(text)
@@ -91,5 +91,30 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	}
 	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: args}
 	e.onServerCalls(backendJob{turn: turn, delegationID: delegationIDOf(turn)}, []provider.ToolCall{call})
+	return true
+}
+
+// A final wait-only utterance can go directly to the queued result. Do
+// not replace an unanswered turn, a speaker decision or a pending recovery.
+func (e *Engine) joinReadyQuoteWait(text string) bool {
+	ts := e.tools
+	if len(ts.deliveries) == 0 || e.hold != nil || e.pendingInterruption != nil ||
+		e.quoteFollowup != nil || e.waitingAnswer != nil || e.obligations.pending() ||
+		(e.specTurn != nil && e.specTurn.interruption != nil) {
+		return false
+	}
+	id := e.quoteWaitTask(text)
+	if id == "" || ts.tasks[id] != nil || ts.deliveries[0].task == nil || ts.deliveries[0].task.ID != id {
+		return false
+	}
+	e.abandonSpeculation("caller is waiting for the ready quotation")
+	turn := e.beginCallerTurn(text, false)
+	turn.ackOnly = true
+	turn.MarkTranscriptFinal()
+	turn.MarkSpeechEnd(e.speechEndAt, e.speechEndMS, e.speechEndSilenceMS)
+	e.commitTurn(turn)
+	e.ensureUserRecorded(turn)
+	e.noteCoalescedTask(id, turn)
+	e.maybeDeliver()
 	return true
 }

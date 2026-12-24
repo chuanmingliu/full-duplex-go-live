@@ -81,3 +81,18 @@ func (e *Engine) runningQuoteReply(p *pendingResponse) string {
 	}
 	return ""
 }
+
+// A caller closing an already delivered quote has no unanswered request.
+// A new calculation, explanation or outstanding draft must retain its owner.
+var noMoreChanges = regexp.MustCompile(`^(?:好|好的|嗯|那|就|行)*(?:没有(?:其他|别的)?(?:要)?(?:调整|改动|改的)|不(?:用)?(?:再)?(?:改|调整))了?$`)
+
+func (e *Engine) closedQuoteAck(t *Turn, request string) bool {
+	if !e.quoteConversation() || t.Transcript == "" || t.QuoteResult || t.resumePoint != nil ||
+		t.interruption != nil || strings.ContainsAny(request, "?？") {
+		return false
+	}
+	ts := e.tools
+	return ts.lastResult != nil && ts.lastResult.Tool.Name == "quote_total" && ts.lastResultComplete &&
+		!ts.lastResultCut && ts.quoteRevision == nil && len(ts.unresolvedQuoteRequests) == 0 &&
+		len(ts.tasks) == 0 && len(ts.deliveries) == 0 && noMoreChanges.MatchString(NormalizePhrase(request))
+}
