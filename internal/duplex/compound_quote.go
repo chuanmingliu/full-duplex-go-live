@@ -43,8 +43,22 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 		return true
 	}
 	tier, question := quoteAndQuestion(text)
+	var choice map[string]any
+	if e.confirmsQuoteRevisions() && e.hasQuotedSelection() {
+		choice, _ = e.comparedLiabilityOption(text)
+	}
 	var args string
 	switch {
+	case choice != nil:
+		// Stage the exact variant before any readback can be interrupted.
+		// A provider may acknowledge a choice without emitting a tool call.
+		// The usual server dispatch still validates it and requires consent.
+		raw, err := json.Marshal(map[string]any{"config": choice})
+		if err != nil {
+			return false
+		}
+		args = string(raw)
+		e.requestedLiability = liabilityRequest{tiers: []string{choice["三者险"].(string)}}
 	case tier != "" && slices.Contains(e.liabilityOptions(), tier):
 		raw, _ := json.Marshal(map[string]any{"config": map[string]string{"三者险": tier}})
 		args = string(raw)
@@ -66,13 +80,16 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if cp == nil && e.specTurn != nil {
 		cp = e.specTurn.interruption
 	}
+	if cp == nil && choice != nil {
+		cp = e.quoteFollowup
+	}
 	e.quoteFollowup = nil
-	e.abandonSpeculation("confirmed quotation request")
+	e.abandonSpeculation("explicit quotation turn")
 	turn := e.beginCallerTurn(text, false)
 	if cp != nil {
 		turn.interruption = cp
 	}
-	if tier == "" {
+	if tier == "" && choice == nil {
 		e.log.Info("quote: routing first saved plan request", "turn", turn.ID)
 		e.consumePriceInvitation(turn)
 		cp = turn.interruption
@@ -86,7 +103,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	e.ensureUserRecorded(turn)
 	if question {
 		e.waitingAnswer = &toolWaitingAnswer{caller: turn}
-	} else if !turn.separateRecovery {
+	} else if !turn.separateRecovery && choice == nil {
 		e.quoteFollowup = cp
 	}
 	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: args}

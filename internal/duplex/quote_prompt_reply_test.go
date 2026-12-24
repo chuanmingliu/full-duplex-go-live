@@ -30,6 +30,7 @@ func TestQuotePromptReply(t *testing.T) {
 		{"三者险改成四百万。", `{"config":{"三者险":"400万"}}`, "三者险按400万"},
 		{"那就选三百万的吧。", twoLimitArgs, "三者险按300万"},
 		{"请比较一下三者险三百万和四百万，其他不变。", twoLimitArgs, "三者险对比300万和400万两档"},
+		{"没有其他调整，就按三百万和四百万两档报。", twoLimitArgs, "三者险对比300万和400万两档"},
 		{"我想比较一下三者险，三百万和四百万。", twoLimitArgs, "三者险对比300万和400万两档"},
 		{"对比三者险400万跟300万。", twoLimitArgs, "三者险对比400万和300万两档"},
 	} {
@@ -258,5 +259,28 @@ func TestQuotePromptChoiceAndNameKeepsModelAnswer(t *testing.T) {
 	}
 	if len(q.requests) > 0 {
 		t.Fatal("started pricing before caller approval")
+	}
+}
+
+func TestReadBackOnlyTheStagedSharedRider(t *testing.T) {
+	e := comparisonChoiceEngine()
+	p := stagePromptTest(t, e, "医保外用药，我想按共享保额加上。", `{"config":{"医保外用药责任险-三者":"共享保额"}}`)
+	if got := e.quotePromptReply(p); got != "三者的医保外用药按共享保额。还有其他保障要调整吗？" {
+		t.Fatalf("wrong scope %q", got)
+	}
+	p2 := stagePromptTest(t, comparisonChoiceEngine(), "医保外用药，我想按共享保额加上。", `{"config":{"医保外用药责任险-三者":"共享保额","三者险":"300万"}}`)
+	if got := e.quotePromptReply(p2); got != "" {
+		t.Fatalf("accepted a different revision: %q", got)
+	}
+	combined := comparisonChoiceEngine()
+	p2 = stagePromptTest(t, combined, "医保外用药，我想按共享保额加上。", `{"config":{"医保外用药责任险-三者":"共享保额","三者险":"300万"}}`)
+	if got := combined.quotePromptReply(p2); !strings.HasPrefix(got, "三者险按300万，三者的医保外用药按共享保额。") {
+		t.Fatalf("lost staged limit: %q", got)
+	}
+	for _, text := range []string{"三类医保外都按共享保额加上。", "医保外用药，我想按共享保额加上，多少钱？", "医保外用药，我想按共享保额加上，司机也要。"} {
+		p.turn.Transcript = text
+		if got := e.quotePromptReply(p); got != "" {
+			t.Fatalf("lost context %q: %q", text, got)
+		}
 	}
 }

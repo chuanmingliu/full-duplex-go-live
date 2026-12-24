@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/chuanmingliu/golive/internal/provider"
+	"github.com/chuanmingliu/golive/internal/tools"
 )
 
 // Match a single affirmative liability selection. Questions, alternative limits,
@@ -26,22 +27,46 @@ func liabilityLimit(text string) string {
 // clears requestedLiability, so a rider limit cannot select a main policy.
 func (e *Engine) comparedLiabilityOption(text string) (selected map[string]any, clarify bool) {
 	tiers := e.requestedLiability.tiers
-	if len(tiers) == 0 || !strings.ContainsAny(text, "选定") || strings.Contains(text, "三者") || !liabilityAmount.MatchString(text) {
+	if !strings.ContainsAny(text, "选定") || strings.Contains(text, "三者") || !liabilityAmount.MatchString(text) {
 		return nil, false
 	}
 	var comparison struct{ Configs []map[string]any }
 	if pending := e.tools.quoteRevision; pending != nil {
-		comparison.Configs = pending.Configs
-	} else if last := e.tools.lastResult; last != nil && last.Tool.Name == "quote_total" {
-		if json.Unmarshal(last.Request.Arguments, &comparison) != nil {
+		if len(tiers) == 0 || len(pending.Configs) < 2 {
 			return nil, false
 		}
-	}
-	if len(comparison.Configs) < 2 {
+		memory, _ := e.memorySnapshot()
+		if !e.quoteRevisionCurrent(pending, memory) {
+			return nil, true
+		}
+		comparison.Configs = pending.Configs
+	} else if last := e.tools.lastResult; last != nil && last.Tool.Name == "quote_total" {
+		if json.Unmarshal(last.Request.Arguments, &comparison) != nil || len(comparison.Configs) < 2 {
+			return nil, false
+		}
+		// A split ASR comparison may never have populated the spoken tier
+		// cache. Only a current, confirmed comparison can supply that context.
+		ts := e.tools
+		if len(tiers) == 0 && (e.requestedLiability.displaced || last.ID == "" || last.ID != ts.quoteTaskID ||
+			ts.confirmedRevision == "" || len(last.Request.Memory) == 0) {
+			return nil, false
+		}
+		if last.Cancelled() || last.Result.Err != nil || tools.ResultStatus(last.Result.Output) != "quote" ||
+			(last.ID != "" && ts.quoteTaskID != "" && (last.ID != ts.quoteTaskID || ts.quoteTaskRevision != ts.quoteRevisionSerial)) {
+			return nil, true
+		}
+		if len(last.Request.Memory) > 0 {
+			memory, version := e.memorySnapshot()
+			if last.Request.QuotePlanVersion != e.quotePlanVersion(last.Tool.Name) ||
+				(last.Request.MemoryVersion != version && !quoteResultMatchesMemory(last, memory)) {
+				return nil, true
+			}
+		}
+	} else {
 		return nil, false
 	}
 	tier := spokenComparisonChoice(text)
-	if tier == "" || !slices.Contains(tiers, tier) || !slices.Contains(e.liabilityOptions(), tier) {
+	if tier == "" || (len(tiers) > 0 && !slices.Contains(tiers, tier)) || !slices.Contains(e.liabilityOptions(), tier) {
 		return nil, true
 	}
 	for _, option := range comparison.Configs {

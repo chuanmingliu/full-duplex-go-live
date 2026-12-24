@@ -14,6 +14,11 @@ var twoLimitComparison = regexp.MustCompile(
 		"([0-9一二两三四五六七八九十百]+万)(?:和|跟|与|还有|以及)([0-9一二两三四五六七八九十百]+万)" +
 		"(?:这两档|两档)?(?:的)?(?:保费|价格|差价|差多少|差多少钱|分别多少钱)?(?:吧|其他不变|其他保障不变)*$")
 
+// These are readback forms only. The matching, validated stage below
+// supplies both the options and the precise scope of the change.
+var revisedPair = regexp.MustCompile(`^(?:没有其他调整了?|其他都?不变)?(?:就)?按([0-9一二两三四五六七八九十百]+万)(?:和|跟|与)([0-9一二两三四五六七八九十百]+万)(?:这)?两档(?:分别)?(?:报|算)(?:个|一下)?(?:总价|价格|价)?(?:吧)?$`)
+var oneSharedRider = regexp.MustCompile(`^(?:那|请|帮我|我想|把)*(?:医保外用药|三者的?医保外用药)(?:责任险)?(?:我想|就)?(?:按|用|选)共享保额加上(?:吧)?$`)
+
 // A request to add all three shared riders can include a request to reprice.
 // Neither clause authorizes bypassing the existing confirmation step.
 var sharedMedicalRequest = regexp.MustCompile(`^(?:那|请|麻烦|帮我)*(?:这|那)?(?:三|3)[项类](?:医保外用药)?(?:都|全部)?(?:按|选|用)共享保额(?:加上|加进去)?(?:(?:然后|再)?(?:重新)?报(?:一下|个)?(?:总价|价|价格))?(?:吧)?$`)
@@ -48,23 +53,10 @@ func (e *Engine) quotePromptReply(p *pendingResponse) string {
 	if e.tools.quoteRevisionSerial%2 == 0 {
 		question = "其他保障还需要改吗？"
 	}
-	if len(rev.Configs) == 0 && (len(rev.Config) == 3 || len(rev.Config) == 4) &&
-		!strings.ContainsAny(t.Transcript, "？?") && sharedMedicalRequest.MatchString(NormalizePhrase(t.Transcript)) {
-		for _, rider := range []string{thirdPartyMedical, driverMedical, passengerMedical} {
-			if rev.Config[rider] != "共享保额" || !slices.Contains(catalog[rider], "共享保额") {
-				return ""
-			}
+	if len(rev.Configs) == 0 && !strings.ContainsAny(t.Transcript, "?？") {
+		if reply := stagedSharedReadback(NormalizePhrase(t.Transcript), rev.Config, catalog); reply != "" {
+			return reply + question
 		}
-		// Only a staged change can supply the limit, never the previous quote.
-		prefix := ""
-		if len(rev.Config) == 4 {
-			limit, _ := rev.Config["三者险"].(string)
-			if limit == "" || !slices.Contains(options, limit) {
-				return ""
-			}
-			prefix = "三者险按" + limit + "，"
-		}
-		return prefix + "三者、司机和乘客的医保外用药都按共享保额。" + question
 	}
 	if len(rev.Config) == 1 && len(rev.Configs) == 0 {
 		limit := liabilityLimit(strings.Replace(t.Transcript, "换成", "改成", 1))
@@ -81,6 +73,9 @@ func (e *Engine) quotePromptReply(p *pendingResponse) string {
 	}
 	if len(rev.Config) == 0 && len(rev.Configs) == 2 {
 		m := twoLimitComparison.FindStringSubmatch(NormalizePhrase(t.Transcript))
+		if m == nil && !strings.ContainsAny(t.Transcript, "?？") {
+			m = revisedPair.FindStringSubmatch(NormalizePhrase(t.Transcript))
+		}
 		if m == nil {
 			return ""
 		}
@@ -145,4 +140,39 @@ func (e *Engine) settleSpokenConfirmation(t *Turn, spoken string) {
 			return
 		}
 	}
+}
+
+// Read only submitted changes. A prior comparison is not evidence that its
+// base limit was selected. Unknown or partly staged scopes need clarification.
+func stagedSharedReadback(text string, config map[string]any, catalog map[string][]string) string {
+	riders := []string{thirdPartyMedical}
+	who := "三者"
+	switch {
+	case sharedMedicalRequest.MatchString(text):
+		riders = append(riders, driverMedical, passengerMedical)
+		who = "三者、司机和乘客"
+	case !oneSharedRider.MatchString(text):
+		return ""
+	}
+	for _, key := range riders {
+		if config[key] != "共享保额" || !slices.Contains(catalog[key], "共享保额") {
+			return ""
+		}
+	}
+	prefix := ""
+	switch len(config) - len(riders) {
+	case 0:
+	case 1:
+		limit, _ := config["三者险"].(string)
+		if limit == "" || !slices.Contains(catalog["三者险"], limit) {
+			return ""
+		}
+		prefix = "三者险按" + limit + "，"
+	default:
+		return ""
+	}
+	if len(riders) > 1 {
+		return prefix + who + "的医保外用药都按共享保额。"
+	}
+	return prefix + who + "的医保外用药按共享保额。"
 }

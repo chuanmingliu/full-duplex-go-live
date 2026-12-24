@@ -23,6 +23,7 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 	}{
 		{"没有其他调整，重新报个总价吧。", true},
 		{"没有其他调整，就按三百万重新报总价。", true},
+		{"没有其他调整了，麻烦重新报个总价。", true},
 		{"其他都不变。", true},
 		{"没有，就这个。", true},
 		{"没有，就这个，免赔额怎么理解？", false},
@@ -53,7 +54,7 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 	ts.lastResult = nil
 	p.calls[0] = revisionCall("{}")
 	task.Request.Arguments = []byte("{}")
-	for _, q := range []string{"我说多少钱？", "好的，先按默认方案报个总价吧。", "那先按默认方案。", "先按默认方案报个总价吧。", "我确认一下，你先按默认方案给我报个总价吧。"} {
+	for _, q := range []string{"那就先按认方案报个总价吧。", "我说多少钱？", "好的，先按默认方案报个总价吧。", "那先按默认方案。", "先按默认方案报个总价吧。", "我确认一下，你先按默认方案给我报个总价吧。"} {
 		p.turn.Transcript = q
 		if e.runningQuoteReply(p) == "" || e.quoteAckGrace(p) >= ackGrace {
 			t.Errorf("missed price-only task: %s", q)

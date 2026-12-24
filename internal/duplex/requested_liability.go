@@ -96,12 +96,13 @@ func standaloneComparisonChoice(text string) string {
 
 // ASR can finalize the name of the coverage before the requested options.
 // Carry only an explicit comparison into the immediately following list.
-var liabilityComparisonLead = regexp.MustCompile(`^(?:我|那|想|要|请|麻烦|你|帮我|给我|先)*(?:比较|对比)(?:一下)?(?:第三者责任险|三者险?)$`)
+var liabilityComparisonLead = regexp.MustCompile(`^(?:我|那|想|要|请|麻烦|你|帮我|给我|先)*(?:(?:比较|对比)(?:一下)?(?:第三者责任险|三者险?)|(?:第三者责任险|三者险?)(?:我|想|要|先|再)*(?:比较|对比)(?:一下)?)$`)
 
 // Keep the customer's explicit liability request across short follow-ups.
 // Other products and riders have independent limits.
 type liabilityRequest struct {
 	awaitingTiers bool
+	displaced     bool // a different coverage topic invalidated the previous comparison
 	tiers         []string
 	restricted    bool
 }
@@ -113,12 +114,11 @@ func (r *liabilityRequest) hear(text string, options []string) {
 		return
 	}
 	if strings.Contains(text, "医保") || strings.Contains(text, "乘客") || strings.Contains(text, "司机") || strings.Contains(text, "车损") || strings.Contains(text, "驾乘") || strings.Contains(text, "交强") || strings.Contains(text, "车价") {
-		r.tiers = nil
-		r.restricted = false
+		*r = liabilityRequest{displaced: true}
 		return
 	}
 	if strings.Contains(text, "默认方案") && !strings.Contains(text, "按默认") {
-		*r = liabilityRequest{}
+		*r = liabilityRequest{displaced: true}
 	}
 	named := strings.Contains(text, "三者") || strings.Contains(text, "第三者")
 	amounts := spokenLimits(text)
