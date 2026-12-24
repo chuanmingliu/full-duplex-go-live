@@ -43,6 +43,11 @@ func (e *Engine) interruptionSnapshot() *live.InterruptionContext {
 		draft = turn.Response
 	}
 	turn.mu.Unlock()
+	// A courtesy invitation following a simple acknowledgment is not a
+	// question the caller asked. A real unfinished answer keeps its owner.
+	if turn.resumePoint == nil && e.quoteConversation() && courtesyInvitation(request, draft) {
+		return nil
+	}
 	if completed == "" && cutting == "" && draft == "" {
 		if e.managesObligations() && request != "" && (turn.resumePoint != nil || unansweredRequest(request)) {
 			return &live.InterruptionContext{ItemID: turn.ID, Revision: turn.Revision, Request: excerpt(request, 256, false)}

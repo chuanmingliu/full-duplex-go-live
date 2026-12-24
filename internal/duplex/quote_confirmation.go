@@ -339,6 +339,10 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 	e.tools.quoteRevision.MedicalScope = ""
 	if openMedical {
 		reply = revisionReply("needs_medical_selection", medicalScopeQuestion, e.tools.quoteRevision)
+	} else if choice != nil && comparisonNameQuestion.MatchString(strings.TrimSpace(turn.Transcript)) {
+		// The follow-up runs in a fresh model turn. Carry the question through
+		// the validated receipt without hardcoding a persona or a spoken name.
+		reply = revisionReply("awaiting_confirmation", "来电人还问了你的名字。先按当前身份简短回答如何称呼你，已经回答过就不重复。"+quoteRevisionSaved, e.tools.quoteRevision)
 	}
 	e.reconcileQuoteRequests(turn, args.Resolved)
 	return call, reply

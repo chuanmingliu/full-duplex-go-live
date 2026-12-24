@@ -69,7 +69,20 @@ var comparisonAddress = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|你好|您
 // the spoken amount cannot set the price or confirm a pending revision.
 var comparisonPriceEcho = regexp.MustCompile(`[，, ]+(?:就按|按|保费是|总价是)(?:[0-9一二两三四五六七八九十百千]+万)?` + yuanRemainder + `(?:吧|了)?[。！! ]*$`)
 
+// Only a separate, complete question about the agent's name can follow a
+// decision here. Never strip punctuation questioning the limit itself or
+// ignore an extra condition, change, or alternative after the question.
+var comparisonNameQuestion = regexp.MustCompile(`[，,。！!；; ]+(?:(?:对了|顺便问一下|顺便问下)[，, ]*)?(?:请问[，, ]*)?(?:[你您](?:叫什么(?:名字)?|的名字(?:是|叫)什么|怎么称呼)|怎么称呼[你您])(?:呢|啊|呀)?[？?。！! ]*$`)
+
 func spokenComparisonChoice(text string) string {
+	text = strings.TrimSpace(text)
+	if question := comparisonNameQuestion.FindStringIndex(text); question != nil {
+		text = text[:question[0]]
+	}
+	return standaloneComparisonChoice(text)
+}
+
+func standaloneComparisonChoice(text string) string {
 	text = comparisonAddress.ReplaceAllString(strings.TrimSpace(text), "")
 	if echo := comparisonPriceEcho.FindStringIndex(text); echo != nil {
 		text = text[:echo[0]]

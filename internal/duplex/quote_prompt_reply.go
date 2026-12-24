@@ -16,7 +16,7 @@ var twoLimitComparison = regexp.MustCompile(
 
 // A request to add all three shared riders can include a request to reprice.
 // Neither clause authorizes bypassing the existing confirmation step.
-var sharedMedicalRequest = regexp.MustCompile(`^(?:那|请|麻烦|帮我)*(?:这|那)?(?:三|3)项(?:医保外用药)?(?:都|全部)?(?:按|选|用)共享保额(?:加上|加进去)?(?:(?:然后|再)?(?:重新)?报(?:一下|个)?(?:总价|价|价格))?(?:吧)?$`)
+var sharedMedicalRequest = regexp.MustCompile(`^(?:那|请|麻烦|帮我)*(?:这|那)?(?:三|3)[项类](?:医保外用药)?(?:都|全部)?(?:按|选|用)共享保额(?:加上|加进去)?(?:(?:然后|再)?(?:重新)?报(?:一下|个)?(?:总价|价|价格))?(?:吧)?$`)
 
 // This is a readback of a successful stage, never a confirmation or a quote.
 // Match the actual tool receipt against current state, including its note:
@@ -69,7 +69,8 @@ func (e *Engine) quotePromptReply(p *pendingResponse) string {
 	if len(rev.Config) == 1 && len(rev.Configs) == 0 {
 		limit := liabilityLimit(strings.Replace(t.Transcript, "换成", "改成", 1))
 		if limit == "" {
-			limit = spokenComparisonChoice(t.Transcript)
+			// Leave independent questions for the normal tool continuation.
+			limit = standaloneComparisonChoice(t.Transcript)
 			if !e.quotedLiabilityChoice(limit) {
 				return ""
 			}

@@ -30,6 +30,7 @@ func TestQuotePromptReply(t *testing.T) {
 		{"三者险改成四百万。", `{"config":{"三者险":"400万"}}`, "三者险按400万"},
 		{"那就选三百万的吧。", twoLimitArgs, "三者险按300万"},
 		{"请比较一下三者险三百万和四百万，其他不变。", twoLimitArgs, "三者险对比300万和400万两档"},
+		{"我想比较一下三者险，三百万和四百万。", twoLimitArgs, "三者险对比300万和400万两档"},
 		{"对比三者险400万跟300万。", twoLimitArgs, "三者险对比400万和300万两档"},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
@@ -203,6 +204,10 @@ func TestQuotePromptSharedMedicalReadback(t *testing.T) {
 		if got := e.quotePromptReply(p); got != readback+"还有其他保障要调整吗？" {
 			t.Fatalf("read back unstaged coverage: %q", got)
 		}
+		p.turn.Transcript = "这三类都按共享保额加上。"
+		if got := e.quotePromptReply(p); got != readback+"还有其他保障要调整吗？" {
+			t.Fatalf("unexpected readback: %q", got)
+		}
 		for _, text := range []string{"这三项不要按共享保额加上。", "这三项都按共享保额加上？", "三项都按共享保额加上，免赔额是什么意思？"} {
 			p.turn.Transcript = text
 			if got := e.quotePromptReply(p); got != "" {
@@ -215,4 +220,43 @@ func TestQuotePromptSharedMedicalReadback(t *testing.T) {
 			t.Fatalf("read back unavailable coverage: %q", got)
 		}
 	})
+}
+
+func TestQuotePromptChoiceAndNameKeepsModelAnswer(t *testing.T) {
+	const text = "那选三百万那一档，对了，你叫什么名字？"
+	const reply = "我叫小林。三者险按300万，还有其他保障要调整吗？"
+	opts := quoteConfig()
+	c := newCollector(opts.Cfg.ClientRate)
+	q := &blockedRevisionQuote{requests: make(chan tools.Request, 1)}
+	e := startQuoteEngine(t, opts, Deps{ASR: newTrailingASR("x"), LLM: &oneDeltaLLM{text: reply}, Emit: c.emit}, q)
+	e.SeedMemory(map[string]any{"quote": map[string]any{"三者险": "200万"}})
+	receipt := make(chan string, 1)
+	e.post(func() {
+		tool := e.tools.byName["quote_total"]
+		tool.Speech = &tools.QuoteSpeech{ConfirmRevisions: true}
+		e.tools.byName[tool.Name] = tool
+		e.tools.quoteBrief = comparisonChoiceEngine().tools.quoteBrief
+		e.tools.lastResult = &tools.Task{Tool: tool, Request: tools.Request{Arguments: json.RawMessage(twoLimitArgs)}, Result: tools.Result{Output: json.RawMessage(`{"status":"quote"}`)}}
+		e.requestedLiability.hear("比较三者险三百万和四百万。", e.liabilityOptions())
+		e.requestedLiability.hear(text, e.liabilityOptions())
+		turn := e.tracker.Begin(text, false)
+		e.commitTurn(turn)
+		call := revisionCall(twoLimitArgs)
+		call.ID = "choice"
+		out, _, _ := e.submitTask(backendJob{turn: turn}, call, e.confirmationTool(tool, call))
+		receipt <- out
+		e.startContinuation(&pendingResponse{delegationID: "choice", createdAt: time.Now(), turn: turn, calls: []provider.ToolCall{call}, outputs: map[string]string{call.ID: out}})
+	})
+	if out := <-receipt; !strings.Contains(out, quoteRevisionSaved) || !strings.Contains(out, "名字") || !strings.Contains(out, `"三者险":"300万"`) {
+		t.Fatalf("lost question or selection: %s", out)
+	}
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end) && !strings.Contains(c.allOutput(), "？"); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.allOutput(); got != reply {
+		t.Fatalf("name answer replaced by readback: %q", got)
+	}
+	if len(q.requests) > 0 {
+		t.Fatal("started pricing before caller approval")
+	}
 }

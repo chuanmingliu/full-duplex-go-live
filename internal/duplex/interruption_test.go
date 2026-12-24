@@ -210,3 +210,25 @@ func TestRecoveryInstructionOnlyOnInterruptedCallerTurn(t *testing.T) {
 		t.Fatal("provider instructions leaked into durable caller history")
 	}
 }
+
+func TestInterruptedInvitationAfterAcknowledgmentIsNotOpenWork(t *testing.T) {
+	for _, tc := range []struct {
+		caller, draft string
+		keep          bool
+	}{
+		{"好的，小翠。", "您还有哪儿想了解的？", false},
+		{"嗯。", "您还有别的想了解的吗？", false},
+		{"好。", "好的，您还有其他问题要问吗？", false},
+		{"免赔额是什么意思？", "您还有别的想了解的吗？", true},
+		{"我说怎么购买。", "您还有哪儿想了解的？", true},
+		{"好的，小翠。", "您刚才问的免赔额，是您要自己承担的部分。", true},
+	} {
+		e, _, _, turn := coalescedQuote(t)
+		e.opts.Cfg.Duplex.InterruptionRecovery = true
+		turn.Transcript = tc.caller
+		turn.AppendResponse(tc.draft)
+		if got := e.interruptionSnapshot() != nil; got != tc.keep {
+			t.Errorf("%q / %q: keep=%v", tc.caller, tc.draft, got)
+		}
+	}
+}

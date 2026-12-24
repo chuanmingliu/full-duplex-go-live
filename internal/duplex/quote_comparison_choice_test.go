@@ -21,6 +21,7 @@ func TestQuoteComparisonFollowedByChoice(t *testing.T) {
 	for _, tc := range []struct{ comparison, choice, limit string }{
 		{"你直接换成三百万或四百万吧。", "那就选三百万的吧。", "300万"},
 		{"比较一百万和四百万。", "我选400万那档。", "400万"},
+		{"比较一百万和四百万。", "我选四百万。请问，怎么称呼您？", "400万"},
 		{"比较两百万和三百万。", "那就选两百万的吧。", "200万"},
 	} {
 		t.Run(tc.limit, func(t *testing.T) {
@@ -105,6 +106,13 @@ func TestQuoteComparisonNoImplicitChoice(t *testing.T) {
 		{"三者险三百万和四百万。", "小翠，我选三百万还是四百万？"},
 		{"三者险三百万和四百万。", "小翠儿，我选三百万那档？"},
 		{"", "小翠儿，我选三百万那档。"},
+		{"", "那选三百万那一档，对了，你叫什么名字？"},
+		{"三者险三百万和四百万。", "我不选三百万那档，对了，你叫什么名字？"},
+		{"三者险三百万和四百万。", "选三百万吗，对了，你叫什么名字？"},
+		{"三者险三百万和四百万。", "选三百万？对了，你叫什么名字？"},
+		{"三者险三百万和四百万。", "选三百万还是四百万，对了，你叫什么名字？"},
+		{"三者险三百万和四百万。", "选三百万，对了，你叫什么名字？先别改。"},
+		{"三者险三百万和四百万。", "选三百万，对了，免赔额是什么意思？"},
 		{"三者险三百万和四百万。", "那就选三百万还是四百万？"},
 		{"三者险三百万和四百万。", "选三百万的吧？"},
 		{"三者险三百万和四百万。", "三百万是不是最便宜？"},
@@ -180,14 +188,17 @@ func TestQuoteComparisonSelectsMatchingVariant(t *testing.T) {
 // a comparison tier, then replay both variants despite the caller's choice.
 func TestQuoteComparisonSplitASRServerDispatch(t *testing.T) {
 	t.Run("split", func(t *testing.T) {
-		testQuoteComparisonDispatch(t, false, "那就选，三百万吧。", "三项都按共享保额，加上。")
+		testQuoteComparisonDispatch(t, false, "你叫什么名字？", "那就选，三百万吧。", "三项都按共享保额，加上。")
 	})
 	t.Run("address_after_cut", func(t *testing.T) {
-		testQuoteComparisonDispatch(t, true, "小翠儿，我选三百万那档。", "这三项都按共享保额加上，然后重新报个价。")
+		testQuoteComparisonDispatch(t, true, "你叫什么名字？", "小翠儿，我选三百万那档。", "这三项都按共享保额加上，然后重新报个价。")
+	})
+	t.Run("choice_and_name", func(t *testing.T) {
+		testQuoteComparisonDispatch(t, false, "", "那选三百万那一档，对了，你叫什么名字？", "这三类都按共享保额加上。")
 	})
 }
 
-func testQuoteComparisonDispatch(t *testing.T, cut bool, choiceText, addText string) {
+func testQuoteComparisonDispatch(t *testing.T, cut bool, separateQuestion, choiceText, addText string) {
 	opts := quoteConfig()
 	c := newCollector(opts.Cfg.ClientRate)
 	q := &blockedRevisionQuote{requests: make(chan tools.Request, 4)}
@@ -246,7 +257,9 @@ func testQuoteComparisonDispatch(t *testing.T, cut bool, choiceText, addText str
 			e.tools.lastResultHeard = "三者险三百万的方案"
 		}
 	})
-	run("你叫什么名字？", "")
+	if separateQuestion != "" {
+		run(separateQuestion, "")
+	}
 	choice := run(choiceText, string(compared.Arguments))
 	if !choice.forced || choice.pending == nil || len(choice.pending.Configs) != 0 || choice.pending.Config["三者险"] != "300万" {
 		t.Fatalf("missing single choice: forced=%t pending=%+v", choice.forced, choice.pending)

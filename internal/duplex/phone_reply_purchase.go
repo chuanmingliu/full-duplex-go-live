@@ -135,3 +135,12 @@ func (f *phoneReply) procedureReply(input string) string {
 	}
 	return ""
 }
+
+func courtesyInvitation(request, reply string) bool {
+	ack := strings.TrimSuffix(strings.TrimSuffix(NormalizePhrase(request), "小翠儿"), "小翠")
+	if !bareReply.MatchString(ack) {
+		return false
+	}
+	text := strings.TrimPrefix(NormalizePhrase(reply), "好的")
+	return emptyInvitation.MatchString(text) || quoteInvitation.MatchString(text)
+}
