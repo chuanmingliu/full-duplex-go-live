@@ -194,6 +194,8 @@ func segmentWhole(cfg config.Config, text string) []string {
 	return out
 }
 
+var listenerPhrases = []string{"嗯嗯", "明白", "我在听", "嗯，您说", "嗯，你说", "嗯嗯，我在听"}
+
 // WarmPhrases synthesizes the server's fixed phrases into the shared cache, for
 // the default voice at the default client rate, and returns how many it added.
 //
@@ -213,6 +215,12 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 	}
 	if cfg.Duplex.Backchannel {
 		texts = append(texts, cfg.Duplex.BackchannelPhrases...)
+	}
+	if cfg.ToolsBaseURL != "" {
+		svc, err := tools.FetchBackchannelService(cfg.ToolsBaseURL, panelToken(cfg), 2*time.Second)
+		if err == nil && svc.Enabled {
+			texts = append(texts, listenerPhrases...)
+		}
 	}
 	if cfg.Duplex.HoldingFiller {
 		texts = append(texts, cfg.Duplex.HoldingFillerPhrases...)
@@ -254,13 +262,25 @@ func FetchOpenersFor(cfg config.Config) (tools.Openers, error) {
 	if cfg.ToolsBaseURL == "" {
 		return tools.Openers{}, fmt.Errorf("no lead service configured")
 	}
+	return tools.FetchOpeners(cfg.ToolsBaseURL, panelToken(cfg), 3*time.Second)
+}
+
+func PanelFillerEnabled(cfg config.Config) bool {
+	if cfg.ToolsBaseURL == "" {
+		return false
+	}
+	filler, err := tools.FetchFillerService(cfg.ToolsBaseURL, panelToken(cfg), 2*time.Second)
+	return err == nil && filler.Enabled
+}
+
+func panelToken(cfg config.Config) string {
 	token := ""
 	if cfg.ToolsTokenFile != "" {
 		if b, err := os.ReadFile(cfg.ToolsTokenFile); err == nil {
 			token = strings.TrimSpace(string(b))
 		}
 	}
-	return tools.FetchOpeners(cfg.ToolsBaseURL, token, 3*time.Second)
+	return token
 }
 
 // MissingPhrases says which of the texts are not yet in the cache for the
@@ -458,7 +478,7 @@ func isRateLimited(err error) bool {
 func synthesizeWhole(ctx context.Context, stream provider.TTSStream, text string) ([]byte, error) {
 	segCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	chunks, err := stream.Synthesize(segCtx, text)
+	chunks, err := stream.Synthesize(segCtx, textForSynthesis(text))
 	if err != nil {
 		return nil, err
 	}

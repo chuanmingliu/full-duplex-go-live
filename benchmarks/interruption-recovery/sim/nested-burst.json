@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "id": "nested-burst",
+  "language": "zh-CN",
+  "persona": "你是车主。开场已经要求三者三百万报价和两个险种的区别，脚本会替你插话四次。请勿重复这些问题、提醒对方接着讲、催报价或代对方作答。听到总价后，只在电话里继续咨询车险，按回答自然追问，一次一件事。可以问剐蹭、报案、拍照、定损、赔付、续保、电子保单、发票、过户、车船税、异地维修、救援、补办、批改、续保资料、赔款进度、停车受损、涉水、玻璃、赔付材料、维修、续保折扣、保单生效、里程。不购买，不提供个人信息。",
+  "goal": "听懂保障和报价，再问二十五个不同的车险问题。",
+  "greeting": "帮我按三者三百万算一下保费，顺便讲讲车损险和三者险的区别。",
+  "actions": [
+    {
+      "id": "ask-limit",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 19500,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "保额是什么？",
+      "max_hold_ms": 5000
+    },
+    {
+      "id": "ask-deductible",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 22900,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "免赔额呢？",
+      "max_hold_ms": 5000
+    },
+    {
+      "id": "ask-compulsory",
+      "trigger": "remote_phrase_heard",
+      "phrase": "免赔",
+      "occurrence": 1,
+      "after_ms": 0,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "交强险要买吗？",
+      "max_hold_ms": 5000
+    },
+    {
+      "id": "cut-resumption",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 33100,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "那理赔是什么意思？",
+      "max_hold_ms": 5000
+    }
+  ],
+  "facts": {},
+  "max_duration_ms": 300000,
+  "max_remote_turns": 80,
+  "answer_delay_ms": 700,
+  "idle_timeout_ms": 30000,
+  "ordinary_reply_quiet_ms": 2700,
+  "hangup_after_goal": false,
+  "retain_audio": false,
+  "retain_transcript": true,
+  "expected_outcome": "conversation"
+}

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chuanmingliu/golive/internal/live"
 )
 
 // Generation is a cancel scope for everything downstream of a user turn.
@@ -63,9 +65,29 @@ func (s TurnState) String() string {
 // read through Timings. The identity fields (ID, Revision, Transcript,
 // Generation) are set once at construction and are safe to read directly.
 type Turn struct {
+	combined         *combinedResume
+	resumePoint      *live.InterruptionContext
+	separateRecovery bool
+	questionPrefix   string // engine loop only, for a second cut across split ASR finals
+	ackOnly          bool
+	originRequest    string                    // originating caller for a tool result or scripted acknowledgement
+	interruption     *live.InterruptionContext // bound on the engine loop
+
 	ID       string
 	Revision int
 	State    TurnState
+
+	// skillScope is inherited only by continuations of the same user request.
+	skillScope string
+	// skillPending is owned by the engine loop, like pending tool responses.
+	skillPending int
+	// Immutable provenance for synchronous tool speech; inherited across its chain.
+	continuationOrigin taskOrigin
+	// A generated quote acknowledgment finishes naturally unless the caller interrupts.
+	waitingTask string
+	// Loop-owned, set only when this caller request has reached the revision tool.
+	quoteRevisionHandled bool
+	quotePrompt          string // validated readback for this tool continuation only
 
 	// Transcript is the user text this revision was generated from.
 	Transcript string
@@ -74,7 +96,9 @@ type Turn struct {
 
 	// Response accumulates the assistant text actually produced. Use
 	// AppendResponse to write it.
-	Response string
+	Response       string
+	finalAnswer    bool   // complete model output, protected by mu
+	streamingDraft string // immutable prefix published under mu while the backend streams
 	// Spoken is the prefix of Response the user actually heard. On a clean
 	// turn it equals Response; after a barge-in it is shorter, and it is what
 	// goes into conversation history. Use SetSpoken to write it.
@@ -93,15 +117,29 @@ type Turn struct {
 	// async tool's ack): a result waiting for a gap does not interrupt it.
 	// Opening is a fixed line said at the start of the turn, before the
 	// model's first token (a result's opening).
-	Scripted bool
-	Opening  string
+	Scripted         bool
+	typedInput       bool
+	waitingAnswerFor *Turn
+	Opening          string
+	// Readout is a deterministic tool-result prefix, separate from its
+	// optional posthook so only the figures establish readout output.
+	Readout       string
+	readoutGroups []string // Exact phrase boundaries for the default quote.
+	// quoteDelivery binds playback accounting to the result seen by this turn.
+	quoteDelivery      *quoteDelivery
+	quoteDeliveryEpoch int
+	quoteClarification bool
+	QuoteResult        bool
 	// Opened is the opener the engine said for this turn at the pause, before
 	// the model's first clause; the pipe says it once. OpenedMS is its audio.
-	Opened   string
-	OpenedMS int64
+	openerCoveredByListener bool // engine loop owns the release decision
+	Opened                  string
+	OpenedMS                int64
+	streamedOpenerBytes     atomic.Int64
 	// OpenerPlanned is the opener chosen when the answer was begun (so the
 	// model can be told to continue from it); said at the pause by sayOpener.
 	OpenerPlanned string
+	talkerOpener  *talkerOpener // loop-owned, attached before backend starts
 	// OpenedAt is when the opener was queued.
 	OpenedAt time.Time
 
@@ -124,7 +162,11 @@ type Turn struct {
 	firstAudio      time.Time
 	firstAudioOut   time.Time
 	firstContent    time.Time
+	firstContentOut time.Time
+	firstReadoutOut time.Time
 	completedAt     time.Time
+
+	completedNaturally bool
 }
 
 // Timings is a consistent snapshot of a turn's milestones.
@@ -141,7 +183,14 @@ type Timings struct {
 	// FirstContent is when the first segment of the answer itself — not the
 	// opener said at the pause — was ready to play.
 	FirstContent time.Time
-	CompletedAt  time.Time
+	// FirstContentOut is when answer audio first left the player. Being
+	// ready in its queue does not establish that the answer was emitted.
+	FirstContentOut time.Time
+	FirstReadoutOut time.Time
+	CompletedAt     time.Time
+	// CompletedNaturally distinguishes a full playback end from a soft
+	// interruption, which can finish without invalidating the generation.
+	CompletedNaturally bool
 }
 
 // Timings returns the turn's milestones.
@@ -159,7 +208,11 @@ func (t *Turn) Timings() Timings {
 		FirstAudio:      t.firstAudio,
 		FirstAudioOut:   t.firstAudioOut,
 		FirstContent:    t.firstContent,
+		FirstContentOut: t.firstContentOut,
+		FirstReadoutOut: t.firstReadoutOut,
 		CompletedAt:     t.completedAt,
+
+		CompletedNaturally: t.completedNaturally,
 	}
 }
 
@@ -296,18 +349,56 @@ func (t *Turn) MarkFirstAudio() { t.stampOnce(&t.firstAudio) }
 // opener) was ready.
 func (t *Turn) MarkFirstContent() { t.stampOnce(&t.firstContent) }
 
-// MarkCompleted records when the turn finished, and reports whether this call
-// was the one that finished it. A turn can be handed to both completion paths —
+// MarkFirstContentOut records the answer's first audio at the output boundary.
+func (t *Turn) MarkFirstContentOut() { t.stampOnce(&t.firstContentOut) }
+
+// MarkFirstReadoutOut observes deterministic result audio leaving the player.
+func (t *Turn) MarkFirstReadoutOut() { t.stampOnce(&t.firstReadoutOut) }
+
+// markOutput commits all output milestones together with the player's chunk.
+// A concurrent completion snapshot cannot observe audio without its content role.
+func (t *Turn) markOutput(content, readout bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	if t.firstAudioOut.IsZero() {
+		t.firstAudioOut = now
+	}
+	if content && t.firstContentOut.IsZero() {
+		t.firstContentOut = now
+	}
+	if content && readout && t.firstReadoutOut.IsZero() {
+		t.firstReadoutOut = now
+	}
+}
+
+// MarkCompleted records a non-natural end and reports whether this call was
+// the one that finished it; the player's normal end uses markCompletedNaturally.
+// A turn can be handed to both completion paths —
 // a truncation report and a natural end arriving for the same playback turn —
 // and the false return is what keeps the second one from emitting a duplicate
 // set of metrics.
 func (t *Turn) MarkCompleted() bool {
+	return t.markCompletion(false)
+}
+
+func (t *Turn) markCompletedNaturally() bool {
+	return t.markCompletion(true)
+}
+
+func (t *Turn) markCompletion(natural bool) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !natural {
+		// A late truncation still invalidates playback-completion proof;
+		// the timestamp keeps its existing first-completion semantics.
+		t.completedNaturally = false
+	}
 	if !t.completedAt.IsZero() {
 		return false
 	}
 	t.completedAt = time.Now()
+	t.completedNaturally = natural
 	return true
 }
 
@@ -315,6 +406,7 @@ func (t *Turn) MarkCompleted() bool {
 func (t *Turn) AppendResponse(text string) {
 	t.mu.Lock()
 	t.Response += text
+	t.streamingDraft = ""
 	t.mu.Unlock()
 }
 
@@ -331,6 +423,15 @@ func (t *Turn) stamp(field *time.Time) {
 	t.mu.Unlock()
 }
 
+func (t *Turn) openerDurationMS(rate int) int64 {
+	if rate > 0 {
+		if n := t.streamedOpenerBytes.Load(); n > 0 {
+			return n * 1000 / (2 * int64(rate))
+		}
+	}
+	return t.OpenedMS
+}
+
 // InheritOpener carries an opener said under an earlier revision of this
 // turn over to this one: the phrase, its length and the stamps of its audio
 // (first segment, first audio, first audio out). Without the stamps the
@@ -345,6 +446,7 @@ func (t *Turn) InheritOpener(from *Turn) {
 	seg, aud, out := from.firstSegment, from.firstAudio, from.firstAudioOut
 	from.mu.Unlock()
 	t.mu.Lock()
+	t.streamedOpenerBytes.Store(from.streamedOpenerBytes.Load())
 	t.Opened, t.OpenedMS, t.OpenedAt, t.OpenerPlanned = from.Opened, from.OpenedMS, from.OpenedAt, from.Opened
 	if t.firstSegment.IsZero() {
 		t.firstSegment = seg

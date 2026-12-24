@@ -11,6 +11,8 @@ import (
 	"github.com/chuanmingliu/golive/internal/live"
 	"github.com/chuanmingliu/golive/internal/metrics"
 	"github.com/chuanmingliu/golive/internal/provider"
+	"github.com/chuanmingliu/golive/internal/requestlog"
+	"github.com/chuanmingliu/golive/internal/tools"
 )
 
 // This file is the think channel: delegation in both of gpt-live-1's modes,
@@ -53,6 +55,15 @@ type pendingResponse struct {
 	// scriptedTask is the task the ack is for: finished already when the
 	// ack is due, it is not said.
 	scriptedTask string
+	generatedAck bool
+	// server: the engine's own tools made the calls (onServerCalls), and
+	// the continuation is the engine's to retire when the caller has gone
+	// on. A client's function result (ContinueResponse) is the point of
+	// the delegation and is read back however late it comes.
+	server bool
+	// Only exact folds into a still-owned task qualify. They need function
+	// history, but the task result itself answers the follow-up.
+	coalescedCalls map[string]*coalescedTask
 }
 
 func (p *pendingResponse) complete() bool {
@@ -76,13 +87,18 @@ func (p *pendingResponse) missing() []string {
 
 // backendJob is one streaming completion and where its results belong.
 type backendJob struct {
+	directReply  string
+	phoneFilter  phoneReply
+	request      string // newest caller input, captured on the loop for skill selection
 	turn         *Turn
 	delegationID string
 	responseID   string
 	// front marks the conversational model of client-auto mode. Its stream is
 	// the live layer thinking, not a delegation, so none of it is reported in
 	// response.event.
-	front bool
+	front       bool
+	asyncRecall bool
+	userPrompt  *tools.UserPromptInput
 }
 
 // delegateTool is the one function the conversational model has in client-auto
@@ -158,6 +174,7 @@ func (e *Engine) cancelBackend() {
 // from the caller's voice, which is what gives it a speech-end origin to
 // measure latency from.
 func (e *Engine) beginGeneration(turn *Turn, reason string, spoken bool) {
+	e.bindInterruption(turn)
 	if len([]rune(turn.Transcript)) < e.opts.Cfg.Duplex.DelegateMinChars && turn.Transcript != "" {
 		return
 	}
@@ -186,6 +203,10 @@ func (e *Engine) beginGeneration(turn *Turn, reason string, spoken bool) {
 
 	if turn.Transcript != "" && !turn.Scripted {
 		e.planOpener(turn)
+		if turn.Opened == "" {
+			e.prepareTalkerOpener(turn.Transcript)
+			e.attachTalkerOpener(turn)
+		}
 	}
 	e.delegatedAt = time.Now()
 	e.delegatedTurn = turn
@@ -232,12 +253,13 @@ func (e *Engine) announceClientDelegation(turn *Turn, id, reason, request string
 		Envelope: live.Envelope{Type: live.ServerDelegationCreated},
 		OffsetMS: offset,
 		Delegation: live.Delegation{
-			ID:         id,
-			Type:       "delegation",
-			Target:     live.DelegationClient,
-			Reason:     reason,
-			Transcript: turn.Transcript,
-			Request:    request,
+			ID:           id,
+			Type:         "delegation",
+			Target:       live.DelegationClient,
+			Interruption: turn.interruption,
+			Reason:       reason,
+			Transcript:   turn.Transcript,
+			Request:      request,
 		},
 	}, e.deps.Emit)
 }
@@ -254,6 +276,7 @@ func (e *Engine) hintSpeculation(turn *Turn, id, target string) {
 		OffsetMS:     e.sessionMS(),
 		DelegationID: id,
 		Target:       target,
+		Interruption: turn.interruption,
 		Transcript:   turn.Transcript,
 	})
 }
@@ -265,10 +288,48 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	front := e.clientAuto()
 	e.respSeq++
 	job := backendJob{
+		directReply:  e.directQuoteReply(turn),
+		phoneFilter:  newPhoneReply(!front && e.quoteConversation() && blockChannelPitch(turn.originalRequest()), turn.originalRequest()),
 		turn:         turn,
+		request:      e.currentRequest(turn),
 		delegationID: delegationIDOf(turn),
 		responseID:   fmt.Sprintf("resp_%s_%d", e.opts.SessionID, e.respSeq),
 		front:        front,
+		asyncRecall:  e.workingMemoryRecall.registration.Enabled,
+	}
+
+	// Only actual caller and playback history belong to the filter. The CRM
+	// renderer appends business guidance to the latest caller message and
+	// would otherwise break the continuity of a corrected question.
+	job.phoneFilter.readHistory(e.history)
+	if job.directReply == "" && job.phoneFilter.purchase && turn.waitingTask == "" && turn.waitingAnswerFor == nil &&
+		turn.interruption == nil && turn.resumePoint == nil && turn.combined == nil && !turn.QuoteResult &&
+		turn.questionPrefix == "" && !e.productPageOpened && !e.wechatAdded && !e.obligations.pending() {
+		job.directReply = job.phoneFilter.procedureReply(turn.Transcript)
+	}
+	if !front && reason == "tool_result" && turn.quotePrompt != "" {
+		job.directReply = turn.quotePrompt
+	}
+
+	if !front && e.userPrompt.Enabled && strings.TrimSpace(turn.Transcript) != "" && turn.waitingTask == "" {
+		job.userPrompt = &tools.UserPromptInput{
+			CallerText: strings.TrimSpace(turn.Transcript), WechatAdded: e.wechatAdded,
+			ProductPageOpened: e.productPageOpened, TrackingStage: e.trackingStage,
+		}
+		if raw, _ := e.memorySnapshot(); len(raw) > 0 {
+			var facts map[string]any
+			if json.Unmarshal(raw, &facts) == nil {
+				job.userPrompt.Business = facts
+			}
+		}
+		if job.userPrompt.Business == nil {
+			job.userPrompt.Business = map[string]any{}
+		}
+		for k, v := range e.opts.UserPromptBusiness {
+			if _, exists := job.userPrompt.Business[k]; !exists {
+				job.userPrompt.Business[k] = v
+			}
+		}
 	}
 	if !front {
 		e.registerDelegation(job.delegationID)
@@ -277,12 +338,13 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 			Envelope: live.Envelope{Type: live.ServerDelegationCreated},
 			OffsetMS: e.sessionMS(),
 			Delegation: live.Delegation{
-				ID:         job.delegationID,
-				Type:       "delegation",
-				Target:     live.DelegationResponses,
-				ResponseID: job.responseID,
-				Reason:     reason,
-				Transcript: turn.Transcript,
+				ID:           job.delegationID,
+				Type:         "delegation",
+				Target:       live.DelegationResponses,
+				Interruption: turn.interruption,
+				ResponseID:   job.responseID,
+				Reason:       reason,
+				Transcript:   turn.Transcript,
 			},
 		}, e.deps.Emit)
 	}
@@ -290,7 +352,26 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	ctx, cancel := context.WithCancel(e.ctx)
 	e.backendCancel = cancel
 	e.backendPending.Add(1)
-	go e.runBackend(ctx, cancel, job, e.backendRequest(e.snapshotMessages(turn, front), front))
+	request := e.backendRequest(e.snapshotMessages(turn, front), front)
+	if turn.waitingTask != "" {
+		// This completion only acknowledges an already submitted task.
+		// New caller requests get their own turn and retain tool access.
+		request.Tools = nil
+		request.ToolChoice = nil
+	}
+	e.wechatTurn = nil
+	latest := job.request
+	if !front && !e.wechatAdded && (strings.Contains(latest, "微信") || strings.Contains(latest, "服务通知")) {
+		e.wechatTurn = turn
+	}
+	if !front && job.asyncRecall && turn.waitingTask == "" {
+		e.injectWorkingMemoryRecall(turn, job.request, &request)
+	}
+	if !front && reason != "tool_result" {
+		e.requireQuoteScopeControl(turn, &request)
+		e.applyQuoteTurnPolicy(turn, &request)
+	}
+	go e.runBackend(ctx, cancel, job, request)
 }
 
 // backendRequest fills in a completion from the session's settings.
@@ -336,8 +417,14 @@ func (e *Engine) systemPrompt(front bool) string {
 	// The engine's own rules for its tools, after the owner's prompt so
 	// they stand where a later instruction outweighs an earlier one.
 	parts = append(parts, strings.TrimSpace(e.opts.Cfg.InstructionsAppend))
+	if !front && e.quoteConversation() {
+		parts = append(parts, quoteConversationStyle)
+	}
 	if front {
 		parts = append(parts, delegationPolicy)
+	}
+	if !front && e.confirmsQuoteRevisions() {
+		parts = append(parts, "你正在直接与来电人通话，称呼对方为您。只输出对方应听到的话，不播报内部分析、计划、角色标签。不要用‘客户要的是’‘用户想要’‘我先说明一下’描述对方；例如说‘您想选五百万，目前最高支持四百万。’")
 	}
 	// The working memory last: everything before it is the same from one
 	// turn to the next and stays in the provider's prefix cache.
@@ -353,6 +440,16 @@ func (e *Engine) systemPrompt(front bool) string {
 	return strings.Join(kept, "\n\n")
 }
 
+func (e *Engine) currentRequest(turn *Turn) string {
+	if turn != nil && turn.Transcript != "" {
+		return turn.Transcript
+	}
+	if e.lastCommitted != nil {
+		return e.lastCommitted.Transcript
+	}
+	return ""
+}
+
 // snapshotMessages builds the backend request on the loop goroutine so the
 // generation goroutine never touches mutable history.
 func (e *Engine) snapshotMessages(turn *Turn, front bool) []provider.Message {
@@ -360,16 +457,82 @@ func (e *Engine) snapshotMessages(turn *Turn, front bool) []provider.Message {
 	if system := e.systemPrompt(front); system != "" {
 		msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: system})
 	}
-	msgs = append(msgs, e.history...)
+	history := e.history
+	if e.skills != nil {
+		_, memoryVersion := e.memorySnapshot()
+		history = expiredSkillHistory(history, skillScope(turn), memoryVersion)
+	}
+	msgs = append(msgs, history...)
 	if turn != nil && turn.Transcript != "" && !e.recordedUser[turn.ID] {
-		msgs = appendUserMessage(msgs, turn.Transcript)
+		msgs = appendCallerTurn(msgs, turn)
+	}
+	if e.hasInterrupted {
+		msgs = scopeInterruptedRequest(msgs, e.currentRequest(turn))
+	}
+	// Keep this on the current request. Repeated openers in conversation
+	// history otherwise teach the model to repeat the same prefix.
+	if !front && e.quoteConversation() && turn != nil && turn.Transcript != "" && len(msgs) > 0 && msgs[len(msgs)-1].Role == provider.RoleUser {
+		note := quoteReplyNote(msgs)
+		if turn.separateRecovery || e.currentQuoteDelivery().automaticContinuation() {
+			note = strings.Replace(note, "有未完的解释就接着补完。", "", 1)
+		}
+		if e.waitingQuoteID(turn) != "" {
+			note += "原报价仍在处理。仅简短回应，不重新调用报价，不承诺具体时间。"
+		}
+		// Keep the caller last. A result, tool continuation or callback must
+		// retain its own final message without a reply-style instruction.
+		last := len(msgs) - 1
+		msgs = append(msgs, msgs[last])
+		msgs[last] = provider.Message{Role: provider.RoleSystem, Content: note}
 	}
 	if turn != nil && turn.OpenerPlanned != "" && !front {
 		// After the user's words, so everything before stays in the
 		// provider's prefix cache.
-		msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: openerNote(turn.OpenerPlanned)})
+		note := openerNote(turn.OpenerPlanned)
+		if turn.talkerOpener != nil {
+			note = "系统会先播放一句简短的话题开场词或应答词。请直接回答用户，不要重复开场词，也不要依赖开场词才能构成完整句子。"
+		}
+		msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: note})
 	}
-	return msgs
+	if !front && e.tools != nil && e.tools.memory != nil {
+		memory, _ := e.memorySnapshot()
+		note := businessStateNote(memory)
+		if note == "" && e.skills != nil {
+			note = wechatBootstrapNote(memory, latestUserText(msgs))
+		}
+		if note != "" {
+			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: note})
+		}
+	}
+	if !front {
+		if turn == nil || turn.waitingTask == "" {
+			if note := e.quoteRecoveryPrompt(turn); note != "" {
+				msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Name: "golive_quote_delivery", Content: note})
+			}
+		}
+		if turn != nil && turn.waitingTask == "" {
+			if note := e.quotePricingStateNote(); note != "" {
+				msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: note})
+			}
+		}
+		if turn != nil && turn.waitingTask != "" {
+			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: "当前只生成一句给来电人听的自然确认话。报价任务已经提交并在运行，不能再次调用任何工具，也不要输出代码或工具标签。根据刚确认的保障简短回应一次，不重复上一句，不报尚未返回的价格。"})
+		}
+	}
+	if turn != nil && (turn.Readout != "" || turn.Opening != "") {
+		// Scope playback instructions to this request's copy of the task
+		// result. The durable result remains authoritative on later turns.
+		instruction := "本条回复会先播放开头“" + turn.Opening + "”，请接着说后面的内容。"
+		if turn.Readout != "" {
+			instruction = "仅本次回复，系统已排队播报报价：“" + turn.Opening + turn.Readout + "”。后续这句话里不得出现任何数字、金额或险种名，不要复述；简短询问客户意见。"
+		}
+		if n := len(msgs); n > 0 && msgs[n-1].Role == provider.RoleSystem {
+			msgs[n-1].Content += "\n" + instruction
+		} else {
+			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: instruction})
+		}
+	}
+	return recoveryMessages(msgs, turn)
 }
 
 // --- running it ---
@@ -382,6 +545,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	// next request — which then paid a fresh handshake.
 	defer cancel()
 	turn := job.turn
+	ctx = requestlog.WithScope(ctx, requestlog.Scope{SessionID: e.opts.SessionID, TurnID: turn.ID, ResponseID: job.responseID, Purpose: "turn"})
 
 	// The request counts as an answer in progress until it has a speech pipe to
 	// show for it, or has failed to get one. See Engine.assistantHasFloor.
@@ -406,7 +570,50 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		}, e.deps.Emit)
 	}
 
-	deltas, err := e.deps.LLM.Stream(ctx, req)
+	if job.directReply == "" && !job.front && !job.asyncRecall && turn.waitingTask == "" && turn.waitingAnswerFor == nil && turn.resumePoint == nil {
+		req = e.prepareSkills(ctx, job, req)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if job.userPrompt != nil {
+		e.renderUserPrompt(req.Messages, *job.userPrompt, turn.ID)
+	}
+	directReply := job.directReply
+	repeatedReadout := turn.readoutFilter()
+	if turn.combined != nil {
+		req = turn.combined.request(req)
+	} else if turn.resumePoint != nil {
+		if !job.front && directReply == "" {
+			var followup string
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				m := req.Messages[i]
+				if m.Role == provider.RoleUser {
+					break
+				}
+				if m.Role == provider.RoleAssistant && m.Content != "" {
+					followup = m.Content
+					break
+				}
+			}
+			directReply = interruptedDefinition(turn.resumePoint, followup)
+		}
+		repeatedReadout = newResumeRepeatFilter(req.Messages)
+		req = resumeRequest(req, turn.resumePoint)
+	} else if caller := turn.waitingAnswerFor; caller != nil {
+		req = waitingAnswerRequest(req, caller)
+	}
+
+	var deltas <-chan provider.LLMDelta
+	var err error
+	if !job.front && directReply != "" {
+		reply := make(chan provider.LLMDelta, 1)
+		reply <- provider.LLMDelta{Text: directReply}
+		close(reply)
+		deltas = reply
+	} else {
+		deltas, err = e.deps.LLM.Stream(ctx, req)
+	}
 	if err != nil && ctx.Err() == nil && retryable(err) {
 		metrics.Default().Retry("llm")
 		e.log.Warn("llm stream retrying", "err", err)
@@ -433,14 +640,52 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	pipe := e.newSpeechPipe(turn, false)
 	settled()
-	var full strings.Builder
+	var full, combined strings.Builder
 	if turn.Opening != "" {
 		// A result's fixed opening goes out before the model's first token,
 		// from the phrase cache: the caller hears "保费给您计算好了，" at once.
-		pipe.Push(turn.Opening)
+		pipe.PushFixed(turn.Opening, false)
 		full.WriteString(turn.Opening)
 		turn.AppendResponse(turn.Opening)
 	}
+	if turn.Readout != "" {
+		if len(turn.readoutGroups) == 0 {
+			pipe.PushFixed(turn.Readout, true)
+		} else {
+			for _, group := range turn.readoutGroups {
+				pipe.PushFixed(group, true)
+			}
+		}
+		full.WriteString(turn.Readout)
+		turn.AppendResponse(turn.Readout)
+	}
+	// Fixed prefixes are already in Turn.Response; append only the model's
+	// continuation when this backend completes.
+	fixedBytes := full.Len()
+
+	guard := e.streamingGuard.Stream()
+	filter := job.phoneFilter
+	emitText := func(text string) {
+		if text == "" {
+			return
+		}
+		full.WriteString(text)
+		if e.opts.Cfg.Duplex.InterruptionRecovery {
+			// Builder.String shares the accumulated bytes. Later writes only append.
+			turn.mu.Lock()
+			turn.streamingDraft = full.String()
+			turn.mu.Unlock()
+		}
+		report(map[string]any{
+			"type":        "response.output_text.delta",
+			"response_id": job.responseID,
+			"delta":       text,
+		})
+		if turn.combined == nil {
+			pipe.Push(text)
+		}
+	}
+	pushText := func(text string) { emitText(filter.push(text, false)) }
 	var calls []provider.ToolCall
 	var usage provider.TokenUsage
 	started := time.Now()
@@ -465,8 +710,13 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 			e.cachedTok.Add(int64(d.Usage.CachedInputTokens))
 		}
 		if d.ToolCall != nil {
-			calls = append(calls, *d.ToolCall)
-			continue
+			// A provider may still emit a call after tools were removed.
+			// This reply belongs to an operation that already started.
+			if turn.resumePoint == nil && turn.waitingAnswerFor == nil && turn.waitingTask == "" {
+				calls = append(calls, *d.ToolCall)
+				continue
+			}
+			e.log.Warn("ignoring tool call during a spoken continuation", "turn", turn.ID)
 		}
 		if d.Text == "" {
 			continue
@@ -480,13 +730,11 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 				"model", req.Model,
 				"ms", time.Since(started).Milliseconds())
 		}
-		full.WriteString(d.Text)
-		report(map[string]any{
-			"type":        "response.output_text.delta",
-			"response_id": job.responseID,
-			"delta":       d.Text,
-		})
-		pipe.Push(d.Text)
+		if turn.combined != nil {
+			combined.WriteString(d.Text)
+			continue
+		}
+		pushText(guard.Push(repeatedReadout.Push(d.Text)))
 	}
 
 	// A stream that ended because it was cancelled did not complete, and what
@@ -496,9 +744,35 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		return
 	}
 
+	if turn.combined != nil {
+		text := turn.combinedText(combined.String())
+		if failed || text == "" {
+			e.log.Warn("turn: invalid combined continuation, retrying separately", "turn", turn.ID)
+			e.post(func() { e.settleCombined(turn, "", false) })
+		} else {
+			pushText(guard.Push(text))
+		}
+	}
+	pushText(guard.Push(repeatedReadout.Flush()))
+	if !failed {
+		pushText(guard.Flush())
+	}
+	if !failed && len(calls) == 0 && e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
+		pushText(e.finishQuoteClarification(ctx, turn, full.String()))
+	}
+	emitText(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""))
 	text := full.String()
-	turn.AppendResponse(text)
+	if turn.combined != nil {
+		pipe.pushCombined(text[fixedBytes:])
+	}
+	turn.AppendResponse(text[fixedBytes:])
+	if !failed && len(calls) == 0 && turn.combined == nil && !turn.Scripted && !turn.QuoteResult {
+		turn.mu.Lock()
+		turn.finalAnswer = !filter.clarified
+		turn.mu.Unlock()
+	}
 	e.log.Debug("think: backend complete",
+		"reply_filtered", filter.stopped, "clarification", filter.clarified,
 		"turn", turn.ID,
 		"chars", len([]rune(text)),
 		"tool_calls", len(calls),
@@ -528,7 +802,9 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 				// when all are in.
 				e.post(func() { e.onServerCallsAmong(job, mine, theirs) })
 			} else {
-				e.post(func() { e.onToolCalls(job, calls) })
+				// Capture the settled application batch; calls is reassigned
+				// below while this callback may already be running.
+				e.post(func() { e.onToolCalls(job, theirs) })
 			}
 			calls = theirs
 			for i, call := range calls {
@@ -593,6 +869,9 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 // poisons every later request.
 func (e *Engine) onToolCalls(job backendJob, calls []provider.ToolCall) {
 	// The question has to be on record before the calls it led to.
+	if job.turn.interruption != nil && !job.turn.separateRecovery && e.tracker.IsCurrent(job.turn) && !e.hasWaitingAnswer() {
+		e.waitingAnswer = &toolWaitingAnswer{caller: job.turn}
+	}
 	e.ensureUserRecorded(job.turn)
 
 	if old, ok := e.pending[job.delegationID]; ok {
@@ -718,6 +997,10 @@ func (e *Engine) ContinueResponse(clientEventID string) {
 // startTypedTurn answers text the user typed. It takes the floor the way a
 // spoken question would.
 func (e *Engine) startTypedTurn() {
+	if e.openingProtected() || e.openingInput != nil {
+		e.openingTyped = true
+		return
+	}
 	text := strings.Join(e.typed, "\n")
 	e.typed = nil
 	if e.assistantHasFloor() {
@@ -725,41 +1008,77 @@ func (e *Engine) startTypedTurn() {
 	}
 	turn := e.tracker.Begin(text, false)
 	e.specTurn = nil
+	turn.typedInput = true
 	e.commitTurn(turn)
 	e.beginGeneration(turn, "typed_input", false)
 }
 
 // startContinuation resumes a backend response with its function results.
 func (e *Engine) startContinuation(p *pendingResponse) {
-	// The calls and their results enter history together, in the order the
-	// model made them.
-	e.history = append(e.history, provider.Message{Role: provider.RoleAssistant, ToolCalls: p.calls})
-	for _, c := range p.calls {
-		e.history = append(e.history, provider.Message{
-			Role:       provider.RoleTool,
-			Name:       c.Name,
-			ToolCallID: c.ID,
-			Content:    p.outputs[c.ID],
-		})
+	e.recordContinuation(p)
+	if e.deliveredQuoteCovers(p) {
+		e.log.Info("quote: delivered result covers calling continuation", "turn", p.turn.ID, "task", e.tools.lastResult.ID)
+		return
 	}
-	e.trimHistory()
+	if e.quoteConfirmationAnswered(p) {
+		e.log.Info("quote: confirmation question answered in calling turn", "turn", p.turn.ID)
+		return
+	}
+	if e.quoteControlAnswered(p) {
+		e.log.Info("quote: control answered in calling turn", "turn", p.turn.ID)
+		return
+	}
 
-	if p.scripted != "" {
-		// The owner's words for the wait, in place of resuming the model —
-		// but only if there is a wait: a task that is done within the grace
-		// (a `need` from the rules takes 15 ms) gets no "请您稍等" (the owner,
-		// 22:31 on 10-23); its result is delivered as usual.
-		grace := ackGrace
+	if p.scripted != "" || p.generatedAck {
+		// Both configured and generated acknowledgments wait for the same
+		// ready-result grace. Fast results go directly to their readout.
+		ts := e.tools
+		if ts == nil {
+			return
+		}
+		if ts.tasks[p.scriptedTask] == nil {
+			e.sayAck(p) // already ready: release the result without a timer
+			return
+		}
+		if ts.ackGraceStarted == nil {
+			ts.ackGraceStarted = map[string]bool{}
+		}
+		ts.ackGraceStarted[p.scriptedTask] = true
+		grace := e.quoteAckGrace(p)
 		time.AfterFunc(grace, func() { e.post(func() { e.sayAck(p) }) })
 		return
 	}
+	if task := e.coveringCoalescedTask(p); task != nil {
+		e.log.Info("tools: a coalesced follow-up is answered by its task result", "turn", p.turn.ID, "task", task.ID, "calls", len(p.calls))
+		return
+	}
+	e.resumeToolSpeech(p)
+}
+
+func (e *Engine) resumeToolSpeech(p *pendingResponse) {
+	prompt := e.quotePromptReply(p)
+	if p.generatedAck {
+		prompt = e.runningQuoteReply(p)
+	}
 	turn := e.tracker.Begin("", false)
+	turn.quotePrompt = prompt
+	turn.skillScope = skillScope(p.turn)
 	turn.DelegationID = p.delegationID
+	turn.originRequest = p.turn.originalRequest()
+	turn.continuationOrigin = taskOriginFromTurn(p.turn)
+	if p.generatedAck {
+		// A generated wait reply can include an independent explanation.
+		turn.ackOnly = !explanationCue.MatchString(turn.originRequest) && !checkoutQuestion(NormalizePhrase(turn.originRequest))
+		turn.waitingTask = p.scriptedTask
+	}
 	e.specTurn = nil
 	e.commitTurn(turn)
-	e.log.Debug("think: resuming the backend with function results",
-		"delegation", p.delegationID, "turn", turn.ID, "calls", len(p.calls),
-		"waited_ms", time.Since(p.createdAt).Milliseconds())
+	attrs := []any{"delegation", p.delegationID, "turn", turn.ID, "calls", len(p.calls), "waited_ms", time.Since(p.createdAt).Milliseconds()}
+	if origin := turn.continuationOrigin; !origin.speechEndAt.IsZero() {
+		attrs = origin.appendTiming(attrs, turn)
+		e.log.Info("tools: continuing with function results", attrs...)
+	}
+	e.log.Debug("think: resuming the backend with function results", attrs...)
 	e.beginGeneration(turn, "tool_result", false)
 }
 
@@ -771,10 +1090,18 @@ var ackGrace = 400 * time.Millisecond
 // floor is free. Loop goroutine.
 func (e *Engine) sayAck(p *pendingResponse) {
 	ts := e.tools
-	if ts == nil {
+	if ts == nil || !ts.ackPending[p.scriptedTask] {
 		return
 	}
 	delete(ts.ackPending, p.scriptedTask)
+	delete(ts.ackGraceStarted, p.scriptedTask)
+	if e.obligations.pending() {
+		return
+	}
+	if p.generatedAck && e.continuationSuperseded(p) {
+		e.maybeDeliver()
+		return
+	}
 	if ts.tasks[p.scriptedTask] == nil {
 		// Done within the grace: no "请您稍等" for a wait that did not happen.
 		// The owner's rule of 23:15 on 10-23 had a quick real result still
@@ -785,33 +1112,48 @@ func (e *Engine) sayAck(p *pendingResponse) {
 		// premium was worked out; the ack only delayed it by 3–4 s. Revised
 		// by the owner, 11:31 on 10-28.
 		e.log.Info("tools: the task finished within the ack's grace; not saying the ack", "task", p.scriptedTask)
+		e.maybeDeliver()
 		return
 	}
 	if e.hangingUp() {
 		return
 	}
-	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() {
+	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() || e.hasWaitingAnswer() {
 		// Somebody is speaking — the model's own sentence, as often as not
 		// ("好的，我帮您算一下" on the 22:39 call of 10-24, and the ack was
 		// dropped). The ack waits for the floor, as long as the task runs.
 		if ts.tasks[p.scriptedTask] != nil {
 			ts.ackPending[p.scriptedTask] = true
+			ts.ackGraceStarted[p.scriptedTask] = true
 			time.AfterFunc(150*time.Millisecond, func() { e.post(func() { e.sayAck(p) }) })
 			return
 		}
 		e.log.Info("tools: the task finished while its ack waited for the floor; not saying it", "task", p.scriptedTask)
 		return
 	}
+	if p.generatedAck {
+		e.resumeToolSpeech(p)
+		return
+	}
+	origin := ts.origins[p.scriptedTask]
+	followsOrigin := p.turn == e.tracker.Current() && e.completedOriginOpener(origin)
+	ackText := quoteAcknowledgment(p.scripted, followsOrigin)
 	turn := e.tracker.Begin("", false)
 	turn.DelegationID = p.delegationID
+	turn.originRequest = p.turn.originalRequest()
+	turn.ackOnly = true
 	turn.Scripted = true
+	if followsOrigin {
+		origin.ackTurnID = turn.ID
+		ts.origins[p.scriptedTask] = origin
+	}
 	e.specTurn = nil
 	e.commitTurn(turn)
-	e.log.Info("tools: saying the ack in place of the model", "turn", turn.ID, "task", p.scriptedTask, "chars", len([]rune(p.scripted)))
+	e.log.Info("tools: saying the ack in place of the model", "turn", turn.ID, "task", p.scriptedTask, "chars", len([]rune(ackText)))
 	pipe := e.newSpeechPipe(turn, true)
-	pipe.Push(p.scripted)
+	pipe.Push(ackText)
 	pipe.Close()
-	turn.AppendResponse(p.scripted)
+	turn.AppendResponse(ackText)
 }
 
 // --- function calls: the conversational model delegating ---
@@ -1004,20 +1346,73 @@ func (e *Engine) AppendCommentary(delegationID, content, clientEventID string) {
 
 // wake asks the loop to look again at whatever is waiting for the floor. It
 // never blocks: the tick is the fallback.
-func (e *Engine) wake() { e.post(e.drainDeferred) }
+func (e *Engine) wake() {
+	e.post(func() {
+		// Match the periodic check's ordering. If the deferred ack is what
+		// releases a result, sayAck performs that delivery itself.
+		e.maybeDeliver()
+		e.drainDeferred()
+	})
+}
 
 // drainDeferred starts the next thing that has been waiting for a quiet caller
 // and a free floor: a function result to read back, then something an
 // application asked to have said.
 func (e *Engine) drainDeferred() {
-	if len(e.continuations) == 0 && len(e.commentary) == 0 {
+	// Let an accepted farewell retire stale work before taking the floor.
+	if e.closeReceiptPending() || e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
 		return
 	}
-	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() {
+	if e.drainOpeningInput() {
+		return
+	}
+	if e.hasWaitingAnswer() {
+		if !e.waitingForCallerCue() && !e.userOpen && !e.awaitingFinal() && e.hold == nil && !e.assistantHasFloor() && e.liveSpeculation() == nil && !e.muted && !e.hangingUp() {
+			e.speakWaitingAnswer()
+		}
+		return
+	}
+	if e.waitingForCallerCue() {
+		return
+	}
+	if e.drainObligations() {
+		return
+	}
+	if len(e.continuations) == 0 && len(e.commentary) == 0 {
+		e.maybeResumeQuoteTotal()
+		return
+	}
+	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() {
 		return
 	}
 	if len(e.continuations) > 0 {
 		p := e.continuations[0]
+		if p.scripted == "" {
+			// A quick tool's continuation arrives off the loop, whenever
+			// the tool returns; by then the caller may have gone on. The
+			// result delivery has had these guards since ISS-094; the
+			// continuation had none, and a late one took the floor over a
+			// newer question — and threw away the head start begun on it
+			// (startContinuation clears specTurn), a whole backend round
+			// on top of the stale answer.
+			if p.server && e.continuationSuperseded(p) {
+				if p.generatedAck {
+					delete(e.tools.ackPending, p.scriptedTask)
+					delete(e.tools.ackGraceStarted, p.scriptedTask)
+				}
+				e.continuations[0] = nil
+				e.continuations = e.continuations[1:]
+				e.recordContinuation(p)
+				e.log.Info("tools: a late continuation is not resumed; the caller has gone on",
+					"turn", p.turn.ID, "calls", len(p.calls), "waited_ms", time.Since(p.createdAt).Milliseconds())
+				e.drainDeferred()
+				return
+			}
+			if e.hold != nil || e.liveSpeculation() != nil {
+				return
+			}
+		}
+		e.continuations[0] = nil
 		e.continuations = e.continuations[1:]
 		e.startContinuation(p)
 		return
@@ -1037,6 +1432,28 @@ func (e *Engine) drainDeferred() {
 	pipe.Push(text)
 	pipe.Close()
 	turn.AppendResponse(text)
+}
+
+// continuationSuperseded says the caller has moved on from the turn whose
+// function results this continuation carries: that turn was killed, or a
+// newer turn of the caller's own words has been committed since. The
+// results still go into the history, where the newer answer can use them;
+// the model is not resumed to answer a question the caller has left.
+// Judged only for the engine's own tools' continuations (pendingResponse.
+// server): an application's late function result is still read back
+// (TestConversationContinuesWhileAFunctionIsPending).
+func (e *Engine) continuationSuperseded(p *pendingResponse) bool {
+	if p.turn == nil {
+		return false
+	}
+	cur := e.tracker.Current()
+	if cur != nil && cur.waitingAnswerFor == p.turn {
+		return false
+	}
+	if p.turn.Dead() {
+		return true
+	}
+	return cur != nil && cur != p.turn && cur.Transcript != "" && !cur.Scripted && cur.Committed()
 }
 
 // SetBackend replaces the session's delegation.responses settings for
@@ -1095,7 +1512,7 @@ func (e *Engine) warmPrefix(reason string) {
 		// Every copy, to its end: with a pool of keys behind the backend each
 		// copy goes to a different account, and each account keeps its own
 		// cache. Racing them would warm one.
-		ctx, cancel := context.WithTimeout(provider.WithEveryCopy(e.ctx), 5*time.Second)
+		ctx, cancel := context.WithTimeout(provider.WithEveryCopy(requestlog.WithScope(e.ctx, requestlog.Scope{SessionID: e.opts.SessionID, Purpose: "prefix_warm"})), 5*time.Second)
 		defer cancel()
 		started := time.Now()
 		deltas, err := e.deps.LLM.Stream(ctx, req)

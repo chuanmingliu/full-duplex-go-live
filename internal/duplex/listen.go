@@ -71,10 +71,12 @@ func (e *Engine) asrOptions() provider.ASROptions {
 // utterance was over, and the turn closed, before a single hypothesis came
 // back. Dialling on suspicion lets the two waits overlap.
 //
-// The cost of a false alarm is one connection that never carries audio and is
-// closed a few seconds later, at most once per standbyMaxAge.
+// During playback the candidate audio can also be sent ahead of confirmation;
+// its results remain buffered until adoption. A rejected audio candidate is
+// closed, and further audio prefeeding is suppressed for standbyMaxAge. Plain
+// handshake pre-dialling remains available during that cooldown.
 func (e *Engine) maybePredialASR() {
-	if !e.opts.Cfg.Duplex.ASRPredial || e.deps.ASR == nil || e.muted || e.asrStandby != nil {
+	if !e.opts.Cfg.Duplex.ASRPredial || e.deps.ASR == nil || e.muted {
 		return
 	}
 	// A run still waiting on its final transcript does not stop the next
@@ -83,6 +85,12 @@ func (e *Engine) maybePredialASR() {
 		return
 	}
 	if e.vad.CandidateMS() <= 0 {
+		if e.asrStandbySamples > 0 {
+			e.closeStandby()
+			// A rejected audio candidate must not be recycled into a later
+			// utterance or cause speculative connection churn on noise.
+			e.asrPrefeedRetryAt = time.Now().Add(standbyMaxAge)
+		}
 		return
 	}
 	// A recognizer that refused the last dial of this kind is not asked again
@@ -91,7 +99,10 @@ func (e *Engine) maybePredialASR() {
 	if time.Now().Before(e.standbyRetryAt) {
 		return
 	}
-	e.asrStandby = dialLazyASR(e.ctx, e.deps.ASR, e.asrOptions())
+	if e.asrStandby == nil {
+		e.asrStandby = dialLazyASR(e.ctx, e.deps.ASR, e.asrOptions())
+	}
+	e.prefeedBargeInASR()
 }
 
 func (e *Engine) closeStandby() {
@@ -99,6 +110,8 @@ func (e *Engine) closeStandby() {
 		_ = e.asrStandby.Close()
 		e.asrStandby = nil
 	}
+	e.asrStandbySamples = 0
+	e.asrStandbyStartMS = 0
 }
 
 // expireStandby drops a connection dialled for something that turned out not
@@ -159,10 +172,16 @@ func (e *Engine) conclude(run *asrRun, text string) {
 	if e.hold != nil && e.judgeHold(text, true) {
 		return
 	}
+	if !e.userOpen && text != "" {
+		e.focusRecheckQuietClose()
+	}
 	if e.ignoring() && !e.userOpen {
 		// Not the caller's: no turn is made of it.
 		e.log.Debug("focus: the utterance went by; no turn made of it", "chars", len([]rune(text)))
 		e.uttVerdict = uttUnjudged
+		return
+	}
+	if e.deferCallerCue(run, text) {
 		return
 	}
 	if e.hold == nil && text != "" {
@@ -187,13 +206,18 @@ func (e *Engine) startRun(startMS int64, itemID string) *asrRun {
 	// the loop goroutine no longer waits on a vendor's handshake — and the
 	// audio written in the meantime is delivered, in order, when it completes.
 	stream := e.asrStandby
+	prefed := e.asrStandbySamples
+	compatible := prefed == 0 || (itemID == "" && e.asrStandbyStartMS == startMS)
 	e.asrStandby = nil
-	predialled := stream != nil && stream.usable(standbyMaxAge)
+	e.asrStandbySamples = 0
+	e.asrStandbyStartMS = 0
+	predialled := stream != nil && compatible && stream.usable(standbyMaxAge)
 	if !predialled {
 		if stream != nil {
 			_ = stream.Close()
 		}
 		stream = dialLazyASR(e.ctx, e.deps.ASR, e.asrOptions())
+		prefed = 0
 	}
 
 	e.asrSeq++
@@ -201,12 +225,13 @@ func (e *Engine) startRun(startMS int64, itemID string) *asrRun {
 		itemID = fmt.Sprintf("user_%d", e.asrSeq)
 	}
 	run := &asrRun{
-		id:       e.asrSeq,
-		stream:   stream,
-		itemID:   itemID,
-		startMS:  startMS,
-		endMS:    startMS,
-		openedAt: time.Now(),
+		id:            e.asrSeq,
+		stream:        stream,
+		itemID:        itemID,
+		startMS:       startMS,
+		endMS:         startMS,
+		openedAt:      time.Now(),
+		prefedSamples: prefed,
 	}
 	e.asrRun = run
 	up, took := stream.ready()
@@ -217,9 +242,21 @@ func (e *Engine) startRun(startMS int64, itemID string) *asrRun {
 		"start_ms", startMS,
 		"predialled", predialled,
 		"connected", up,
+		"prefed_ms", prefed*1000/provider.PipelineRate,
 		"connect_ms", took.Milliseconds())
 
+	var buffered []provider.ASRResult
+	if prefed > 0 {
+		buffered = stream.bufferedResults()
+	}
 	go func(id uint64, s provider.ASRStream) {
+		for _, res := range buffered {
+			select {
+			case e.asrCh <- asrEvent{run: id, res: res}:
+			case <-e.ctx.Done():
+				return
+			}
+		}
 		for res := range s.Results() {
 			select {
 			case e.asrCh <- asrEvent{run: id, res: res}:
@@ -334,10 +371,18 @@ func (e *Engine) onASREvent(ev asrEvent) {
 		e.noteWords(run, text)
 		return
 	}
+	if ev.res.Final && e.deferCallerCue(run, text) {
+		e.noteWords(run, text)
+		return
+	}
+	e.cutForCallerCue(run, text)
 	// While the hold is still undecided the utterance may yet be swallowed
 	// whole, and a transcript cannot be taken back, so nothing is shown for
 	// it. The next event after the hold resolves catches the client up.
 	if e.hold == nil && !e.ignoring() {
+		if !ev.res.Final && !run.cueSeen && text != run.lastText {
+			e.prefetchWorkingMemoryRecall(text)
+		}
 		e.emitInputTranscript(run, text, ev.res.Final)
 	}
 
@@ -390,7 +435,11 @@ func (e *Engine) onASREvent(ev asrEvent) {
 // dropped as soon as there are any — the same rule as for any other guess.
 func (e *Engine) maybeEarlyFinal() {
 	d := e.opts.Cfg.Duplex
-	if d.EarlyFinalMS <= 0 || !e.opts.Speculative || e.deps.ASR == nil {
+	wait := d.EarlyFinalMS
+	if e.fillerConfig.Enabled && d.FillerEarlyReleaseMS > 0 && (wait <= 0 || d.FillerEarlyReleaseMS < wait) {
+		wait = d.FillerEarlyReleaseMS
+	}
+	if wait <= 0 || !e.opts.Speculative || e.deps.ASR == nil {
 		return
 	}
 	// Not held back while an interruption is being weighed. That weighing
@@ -405,7 +454,22 @@ func (e *Engine) maybeEarlyFinal() {
 	if run == nil || run.sendDone || run.ended {
 		return
 	}
-	if e.vad.TrailingSilenceMS() < float64(d.EarlyFinalMS) {
+	// Ask for a recognition update at the first short pause after a
+	// substantive phrase. Keep listening on the continuation stream.
+	// This never shortens the VAD endpoint or authorizes early playback.
+	if e.quoteConversation() && !run.continuation && e.vad.ActiveMS() >= 500 && run.lastText != "" {
+		wait = min(wait, 40)
+	}
+	pauseMS := wait
+	assisted := false
+	if pauseMS > 40 && e.detectorMayAssist(run) {
+		pauseMS = 40
+		assisted = true
+	}
+	if e.vad.TrailingSilenceMS() < float64(pauseMS) {
+		return
+	}
+	if e.obligations.holdShortPrefix(run.continuation, run.lastText, e.vad.TrailingSilenceMS()) {
 		return
 	}
 	// Only a recognition that has heard speech is worth a final. The one that
@@ -415,6 +479,11 @@ func (e *Engine) maybeEarlyFinal() {
 		return
 	}
 
+	if assisted {
+		e.detectorAssisted = true
+		e.detectorAssistedStart = e.utterStartMS
+		e.log.Info("backchannel: earlier ASR final requested", "utterance_start_ms", e.utterStartMS, "pause_ms", int(e.vad.TrailingSilenceMS()), "original_pause_ms", d.EarlyFinalMS)
+	}
 	run.sendDone = true
 	run.sendDoneAt = time.Now()
 	if err := run.stream.CloseSend(); err != nil {
@@ -453,13 +522,22 @@ func (e *Engine) onEarlyRunEvent(run *asrRun, ev asrEvent) {
 	case ev.res.Final:
 		text = joinTranscript(run.prefix, strings.TrimSpace(ev.res.Text))
 	default:
-		// A hypothesis for audio already sent. The final is right behind it.
+		// An explicit question can arrive just after the early close. Prepare
+		// only while the continuation is silent. Do not update either ASR
+		// run: onEarlyFinal still cancels a guess if the words change.
+		cur := e.asrRun
+		if e.userOpen && cur != nil && cur.continuation && !cur.finalSeen && !cur.sendDone && cur.raw == "" &&
+			e.vad.ActiveMS() == cur.activeAtOpen && e.quoteConversation() {
+			if partial := strings.TrimSpace(ev.res.Text); completeQuestion.MatchString(partial) {
+				e.speculateOnFinal(joinTranscript(run.prefix, partial))
+			}
+		}
 		return
 	}
 	e.earlyRun = nil
 	run.finalSeen = true
 	_ = run.stream.Close()
-	e.onEarlyFinal(run, text)
+	e.onEarlyFinal(run, text, ev.res.Final && ev.res.Err == nil && !ev.done && strings.TrimSpace(ev.res.Text) != "")
 }
 
 // expireEarlyFinal gives up on an early final that is not coming.
@@ -473,12 +551,12 @@ func (e *Engine) expireEarlyFinal() {
 	e.earlyRun = nil
 	run.finalSeen = true
 	_ = run.stream.Close()
-	e.onEarlyFinal(run, run.lastText)
+	e.onEarlyFinal(run, run.lastText, false)
 }
 
 // onEarlyFinal settles the words up to the pause and, if the pause is still
 // running, begins the answer on them.
-func (e *Engine) onEarlyFinal(run *asrRun, text string) {
+func (e *Engine) onEarlyFinal(run *asrRun, text string, recognized bool) {
 	cur := e.asrRun
 	if cur == nil || !cur.continuation || cur.finalSeen {
 		return // the utterance has been concluded without it
@@ -498,7 +576,11 @@ func (e *Engine) onEarlyFinal(run *asrRun, text string) {
 		e.noteWords(cur, full)
 		return
 	}
+	e.cutForCallerCue(cur, full)
 	if e.hold == nil {
+		if !e.ignoring() && !cur.cueSeen && full != cur.lastText {
+			e.prefetchWorkingMemoryRecall(full)
+		}
 		e.emitInputTranscript(cur, full, false)
 	}
 	e.noteWords(cur, full)
@@ -516,6 +598,30 @@ func (e *Engine) onEarlyFinal(run *asrRun, text string) {
 		return // they are talking again; what they say decides the rest
 	}
 	e.speculateOnFinal(full)
+	if recognized && e.fillerConfig.Enabled && e.opts.Cfg.Duplex.FillerEarlyReleaseMS > 0 && fillerThoughtComplete(full) {
+		cur.pendingFillerFinal = full
+		e.maybeReleaseFinalOpener()
+	}
+}
+
+func (e *Engine) maybeReleaseFinalOpener() {
+	cur := e.asrRun
+	if cur == nil || cur.pendingFillerFinal == "" {
+		return
+	}
+	if !e.userOpen || cur.raw != "" || cur.sendDone || e.vad.ActiveMS() > cur.activeAtOpen ||
+		e.hold != nil || e.muted || e.ignoring() || e.hangingUp() {
+		cur.pendingFillerFinal = ""
+		return
+	}
+	if e.vad.TrailingSilenceMS() < float64(e.opts.Cfg.Duplex.FillerEarlyReleaseMS) {
+		return
+	}
+	text := cur.pendingFillerFinal
+	cur.pendingFillerFinal = ""
+	if turn := e.liveSpeculation(); turn != nil && sameWords(turn.Transcript, text) {
+		e.sayOpenerAtPause(turn, true)
+	}
 }
 
 // speculateOnFinal begins the answer on words the recognizer has finished
@@ -547,6 +653,9 @@ func (e *Engine) acknowledging(text string) bool {
 // The gates are maybeSpeculate's, less the ones that exist because a partial
 // may not be the whole of what was said: this is.
 func (e *Engine) speculateOnFinal(text string) {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted || e.hold != nil || e.ignoring() || text == "" || e.liveSpeculation() != nil {
 		return
 	}
@@ -593,6 +702,11 @@ func (e *Engine) closeUtteranceASR(d audio.Decision) {
 		e.earlyRun = nil
 		prev.endMS = run.endMS
 		e.asrRun = prev
+		// The pause has closed. If ASR is late, use the normal speculative
+		// close path. The final still has to confirm or revise the guess.
+		if e.quoteConversation() && fillerThoughtComplete(prev.lastText) {
+			e.speculateAtClose()
+		}
 		return
 	}
 	run.sendDone = true
@@ -787,6 +901,7 @@ func (e *Engine) noteWords(run *asrRun, text string) {
 		run.activeAtChange = e.vad.ActiveMS()
 	}
 	run.lastText = text
+	e.prepareTalkerOpener(text)
 }
 
 // maybeSettle ends a turn the detector cannot.
@@ -805,6 +920,9 @@ func (e *Engine) noteWords(run *asrRun, text string) {
 // the recognizer has fallen behind someone who is still talking, and what
 // tells that apart is that they are, audibly, still talking.
 func (e *Engine) maybeSettle() {
+	if e.simFloor.active() {
+		return
+	}
 	d := e.opts.Cfg.Duplex
 	if d.SettledCloseMS <= 0 || !e.userOpen || e.muted || e.hold != nil {
 		return
@@ -890,6 +1008,9 @@ func (e *Engine) liveSpeculation() *Turn {
 // end the turn got no head start. Now a resumption abandons the guess at once
 // and re-arms the watch.
 func (e *Engine) maybeSpeculate() {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted {
 		return
 	}
@@ -919,12 +1040,11 @@ func (e *Engine) maybeSpeculate() {
 	if e.liveSpeculation() != nil {
 		return
 	}
-	// A final for the words so far has been asked for and is a round trip
-	// away. Until it lands, the words in hand are the hypothesis that was
-	// trailing the audio when it was asked for — on the real recognizer,
-	// "你好，今天天气" for "你好，今天天气怎么样？" — and a guess made on them is
-	// made to be thrown away fifty milliseconds later.
+	// Reuse the ASR round trip only for a stable complete question.
 	if e.earlyRun != nil {
+		if cur := e.asrRun; cur != nil && cur.continuation && cur.raw == "" && e.vad.ActiveMS() == cur.activeAtOpen {
+			e.speculatePendingFinal(e.earlyRun, time.Now())
+		}
 		return
 	}
 	run := e.asrRun
@@ -967,6 +1087,15 @@ func (e *Engine) maybeSpeculate() {
 	if n := len([]rune(run.lastText)); n < d.SpeculativeMinChars && class != endpoint.Complete {
 		e.specWhy = fmt.Sprintf("partial is %d characters; speculative_min_chars is %d",
 			n, d.SpeculativeMinChars)
+		return
+	}
+	// Start preparing an explicit question as soon as the recognizer
+	// supplies its ending. A less certain hypothesis still needs a pause.
+	// The final match gates playback and execution in either case.
+	if e.quoteConversation() && e.hold == nil && !run.changedAt.IsZero() &&
+		(completeQuestion.MatchString(run.lastText) ||
+			(class == endpoint.Complete && e.vad.TrailingSilenceMS() >= 40 && time.Since(run.changedAt) >= 40*time.Millisecond)) {
+		e.startSpeculativeTurn(run.lastText)
 		return
 	}
 	if e.vad.TrailingSilenceMS() <= 0 {
@@ -1012,6 +1141,9 @@ func (e *Engine) maybeSpeculate() {
 // slow. When the final agrees the turn is simply confirmed; when it does not,
 // the turn is revised exactly as a mid-pause guess would have been.
 func (e *Engine) speculateAtClose() {
+	if e.simFloor.active() {
+		return
+	}
 	if !e.opts.Speculative || e.muted || e.hold != nil || e.ignoring() {
 		return
 	}
@@ -1029,6 +1161,12 @@ func (e *Engine) speculateAtClose() {
 }
 
 func (e *Engine) startSpeculativeTurn(text string) {
+	if e.openingProtected() || e.openingInput != nil {
+		return
+	}
+	if _, cue := e.turnTaking.config.SplitCue(text); cue || (e.waitingForCallerCue() && e.bcSet.Matches(text)) {
+		return
+	}
 	if e.hangingUp() {
 		// Nothing after the farewell is answered, and a turn begun here
 		// would become the current one and abort the farewell's speech
@@ -1036,7 +1174,7 @@ func (e *Engine) startSpeculativeTurn(text string) {
 		// caller's own reply to it).
 		return
 	}
-	turn := e.tracker.Begin(text, true)
+	turn := e.beginCallerTurn(text, true)
 	e.specTurn = turn
 	e.resumeNoted = false
 	e.log.Debug("think: speculating on a stable partial",
@@ -1062,7 +1200,7 @@ func (e *Engine) abandonSpeculation(reason string) {
 	e.forgetDelegation(delegationIDOf(spec))
 	e.cancelBackend()
 	if e.tracker.IsCurrent(spec) {
-		if spec.Opened != "" {
+		if spec.Opened != "" && e.player.FinishOpenerAsBackchannel(spec.ID, spec.Generation) {
 			// The opener was said at the base pause and the caller went on:
 			// it finishes as an 嗯 of listening (one word), the rest of the
 			// guess is dropped without a sound, and the fragment that follows
@@ -1070,9 +1208,8 @@ func (e *Engine) abandonSpeculation(reason string) {
 			if pipe := e.speech.Load(); pipe != nil {
 				pipe.Abort()
 			}
-			e.player.FinishOpenerAsBackchannel(spec.ID)
 			e.skipOpenerUntil = time.Now().Add(openerSkipAfterBackchannel)
-			e.log.Info("speak: the opener became a backchannel; the caller went on", "turn", spec.ID, "opener_ms", spec.OpenedMS, "reason", reason)
+			e.log.Info("speak: the opener became a backchannel; the caller went on", "turn", spec.ID, "opener_ms", spec.openerDurationMS(e.opts.ClientRate), "reason", reason)
 		} else {
 			e.abortSpeech()
 		}
@@ -1087,6 +1224,20 @@ func (e *Engine) abandonSpeculation(reason string) {
 }
 
 func (e *Engine) onFinalTranscript(run *asrRun, text string) {
+	if text != "" && e.simFloor.active() {
+		e.simFloor.last = run
+		e.simFloor.finals = append(e.simFloor.finals, text)
+		return
+	}
+	if e.simFloor.last != nil && text != "" {
+		text = strings.Join(append(e.simFloor.finals, text), "，")
+		e.simFloor.last, e.simFloor.finals = nil, nil
+	}
+	e.requestedLiability.hear(text, e.liabilityOptions())
+	if e.explainLiabilityLimit(text) {
+		return
+	}
+
 	if text == "" {
 		// Nothing was said after all. Drop any speculation so its audio never
 		// reaches the user.
@@ -1102,6 +1253,9 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 		return
 	}
 
+	if e.deferOpeningInput(text) {
+		return
+	}
 	// The caller's words, final: the keyword rules' moment.
 	e.checkHangupRules(text)
 	if e.tools != nil && e.tools.endCall != nil && !e.tools.endCall.byModel {
@@ -1110,8 +1264,15 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 		e.abandonSpeculation("the call is ending")
 		return
 	}
+	text, consumed := e.acceptCallerCue(run, text)
+	if consumed {
+		return
+	}
+	if e.handleExplicitQuote(text) {
+		return
+	}
 	if spec := e.liveSpeculation(); spec != nil {
-		if sameWords(spec.Transcript, text) {
+		if sameWords(spec.Transcript, text) && (e.pendingInterruption == nil || spec.interruption == e.pendingInterruption) {
 			// The guess held: the audio already flowing is correct, and the
 			// final transcript costs nothing. This is the whole point of
 			// speculating.
@@ -1144,7 +1305,11 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 		} else {
 			e.abortSpeech()
 		}
+		e.player.mu.Lock()
 		revised := e.tracker.Revise(spec.ID, text, true)
+		if revised != nil && e.pendingInterruption == nil {
+			revised.interruption = spec.interruption
+		}
 		e.specTurn = nil
 		e.specAbandoned++
 		metrics.Default().SpeculationAbandoned()
@@ -1153,19 +1318,22 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 				// Said already, at the pause; the revised answer follows it,
 				// and the opener's audio stamps come with it.
 				revised.InheritOpener(spec)
+				e.player.adoptOpenerLocked(spec, revised)
 			}
+			e.player.mu.Unlock()
 			e.sayOpener(revised)
 			e.commitTurn(revised)
 			e.beginGeneration(revised, "revision", true)
 			return
 		}
+		e.player.mu.Unlock()
 	}
 
 	e.specTurn = nil
 	if e.hangingUp() {
 		return
 	}
-	turn := e.tracker.Begin(text, false)
+	turn := e.beginCallerTurn(text, false)
 	turn.MarkTranscriptFinal()
 	e.sayOpener(turn)
 	e.commitTurn(turn)
@@ -1186,12 +1354,25 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 // it carries the caller's words it becomes the turn the conversation is owed an
 // answer to.
 func (e *Engine) commitTurn(turn *Turn) {
+	e.bindInterruption(turn)
+	e.acceptObligations(turn)
+	if turn.interruption != nil && turn.interruption == e.pendingInterruption {
+		e.pendingInterruption = nil
+	}
+	if e.hold != nil && e.hold.interruption == turn.interruption {
+		e.hold.interruption = nil
+	}
 	turn.commit(e.deps.Emit)
+	e.retainQuoteRequest(turn)
 	if turn.Transcript == "" {
 		return
 	}
 	if e.tools != nil {
+		e.rememberQuoteScope(turn)
 		e.tools.callerTurns++
+		e.tools.silence.attempts = 0
+		e.tools.silence.lastTemplate = ""
+		e.tools.silence.due = time.Time{}
 	}
 	// Something the caller said earlier and was never answered — they carried
 	// on after a pause that closed the turn, or asked again before the answer
@@ -1246,11 +1427,37 @@ const openerContinuationMS = 1000
 // same words (Turn.Opened). Loop goroutine, before the turn is committed, so
 // the pipe's first segment — held until the commit — queues behind it.
 func (e *Engine) sayOpener(turn *Turn) {
+	e.sayOpenerAtPause(turn, false)
+}
+
+const shortQuoteUtteranceRunes = 12
+
+// A quote conversation already has explicit acknowledgement and callback turns.
+func (e *Engine) quoteConversation() bool {
+	return e.tools != nil && e.tools.byName["quote_total"].Name != ""
+}
+
+func (e *Engine) sayOpenerAtPause(turn *Turn, early bool) {
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || len(d.OpenerPhrases) == 0 || turn == nil || turn.Scripted || e.hangingUp() {
+	if ((!d.Opener || len(d.OpenerPhrases) == 0) && !e.fillerConfig.Enabled) || turn == nil || turn.Scripted || e.hangingUp() {
 		return
 	}
 	if turn.Opened != "" || !turn.Timings().FirstAudio.IsZero() {
+		return
+	}
+	if e.fillerConfig.Enabled && (turn.openerCoveredByListener || (e.lastListenerAudioEnd.After(e.userSince) && time.Since(e.lastListenerAudioEnd) < 350*time.Millisecond)) {
+		turn.openerCoveredByListener = true
+		e.discardFiller("recent_ai_backchannel_playback")
+		return
+	}
+	// Use a fresh, contextual acknowledgement only on a longer, settled
+	// utterance. A late filler must not queue ahead of the actual answer.
+	if e.quoteConversation() {
+		if !early && e.fillerConfig.Enabled && len([]rune(NormalizePhrase(turn.Transcript))) > shortQuoteUtteranceRunes && e.player.FreeForOpener() {
+			e.useFiller(turn, false)
+		} else if !early {
+			e.discardFiller("direct_answer")
+		}
 		return
 	}
 	if !e.player.FreeForOpener() {
@@ -1279,13 +1486,32 @@ func (e *Engine) sayOpener(turn *Turn) {
 		}
 		e.log.Debug("speak: a fragment after a backchannel opens with a phrase of another kind", "turn", turn.ID, "voiced_ms", e.lastActiveMS, "opener", phrase)
 	}
+	if e.fillerConfig.Enabled && !fragment && e.useFiller(turn, early) {
+		return
+	}
 	if phrase == "" {
 		phrase = e.planOpener(turn)
 	}
 	if phrase == "" {
 		return
 	}
-	cached, ok := Phrases().Get(e.phraseKey(phrase))
+	key := e.phraseKey(phrase)
+	cached, ok := Phrases().Get(key)
+	if !ok && e.fillerConfig.Enabled {
+		// Startup primes the profile rate. A phone or simulator can negotiate a
+		// different rate; the normal playback path below resamples the same voice.
+		key.Rate = SynthesisRate(e.opts.Cfg, e.opts.Cfg.ClientRate)
+		cached, ok = Phrases().Get(key)
+	}
+	source := "template"
+	if !e.fillerConfig.Enabled {
+		e.attachTalkerOpener(turn)
+		if generated, prepared, ready := e.takeTalkerOpener(turn, fragment); ready {
+			phrase, cached, ok = generated, prepared, true
+			turn.OpenerPlanned = generated
+			source = "talker"
+		}
+	}
 	if !ok {
 		e.log.Debug("speak: no opener in the cache yet", "text", phrase)
 		return
@@ -1324,17 +1550,17 @@ func (e *Engine) sayOpener(turn *Turn) {
 	turn.OpenedMS = int64(audio.PCM16(e.opts.ClientRate).DurationMS(pcm))
 	e.lastSaidOpener = phrase
 	turn.MarkFirstSegment()
-	seg := Segment{Gen: turn.Generation, TurnID: turn.ID, Revision: turn.Revision}
+	seg := Segment{Gen: turn.Generation, TurnID: turn.ID, owner: turn, Revision: turn.Revision}
 	begin, body, mark := seg, seg, seg
 	begin.Kind, begin.Text = SegBegin, phrase
-	body.Kind, body.PCM = SegAudio, pcm
+	body.Kind, body.PCM, body.openerSource, body.Text = SegAudio, pcm, source, phrase
 	mark.Kind, mark.Text = SegMark, phrase
 	e.player.Enqueue(begin)
 	turn.MarkFirstAudio()
 	e.player.Enqueue(body)
 	e.player.Enqueue(mark)
 	turn.AppendResponse(phrase)
-	e.log.Debug("speak: opened the answer from the phrase cache at the pause", "turn", turn.ID, "text", phrase,
+	e.log.Debug("speak: opened the answer from the phrase cache at the pause", "source", source, "turn", turn.ID, "text", phrase,
 		"audio_ms", int(audio.PCM16(e.opts.ClientRate).DurationMS(pcm)), "lead_ms", leadMS)
 }
 
@@ -1360,7 +1586,7 @@ func (e *Engine) planFragmentOpener(turn *Turn) string {
 	}
 	question := endpoint.ReadsAsQuestion(turn.Transcript)
 	pool := d.OpenerPhrases
-	if sc := e.openers.Match(turn.Transcript, question); sc != nil {
+	if sc := e.openers.Match(turn.Transcript, question); sc != nil && !(sc.ID == "price" && coverageLimitQuestion.MatchString(NormalizePhrase(turn.Transcript))) {
 		pool = sc.Phrases
 	}
 	var fresh, any []string
@@ -1398,11 +1624,19 @@ func (e *Engine) planFragmentOpener(turn *Turn) string {
 
 // planOpener chooses the opener for a turn's answer from the pool that fits
 // how the caller's words read — a question gets 嗯，/这个呀，/我看一下，…, a
-// statement 好的，/明白，/行，… — never one said in the last three turns, and
-// records it on the turn so the model is told to continue from it.
+// statement 好的，/明白，/行，…. It prefers the least recently selected phrase,
+// avoids an immediate repeat when possible, and records the choice so the
+// model is told to continue from it. The recent-three window expands a small
+// pool with generic candidates; it is not a strict three-turn exclusion.
 func (e *Engine) planOpener(turn *Turn) string {
+	if e.quoteConversation() {
+		return ""
+	}
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || turn == nil || turn.OpenerPlanned != "" {
+	if turn == nil {
+		return ""
+	}
+	if (!d.Opener && !e.fillerConfig.Enabled) || turn.OpenerPlanned != "" {
 		return turn.OpenerPlanned
 	}
 	question := endpoint.ReadsAsQuestion(turn.Transcript)
@@ -1415,11 +1649,12 @@ func (e *Engine) planOpener(turn *Turn) string {
 	// idea at the cache's latency (tools/openers.go).
 	scenario := ""
 	generic := pool
-	if sc := e.openers.Match(turn.Transcript, question); sc != nil {
+	if sc := e.openers.Match(turn.Transcript, question); sc != nil && !(sc.ID == "price" && coverageLimitQuestion.MatchString(NormalizePhrase(turn.Transcript))) {
 		pool, scenario = sc.Phrases, sc.ID
 	}
-	// The least recently said phrase of the pool, never the one said last;
-	// when every phrase of a small scenario pool has been said this call,
+	// The least recently selected phrase of the pool, never the one selected
+	// last when alternatives exist; when every phrase of a small scenario
+	// pool appears in the recent-three selection history,
 	// the profile's generic pool joins the candidates. Random choice among
 	// "not in the last three" let 保费呢， come twice in five price questions
 	// (the owner, 10:07 on 10-28: "I hear 保费呢 more than once").
@@ -1521,7 +1756,7 @@ func openerNote(phrase string) string {
 // 600 ms patience waits; this takes the opener's length off them.
 func (e *Engine) maybeOpenDuringPatience() {
 	d := e.opts.Cfg.Duplex
-	if !d.Opener || e.patience <= 0 || !e.userOpen {
+	if e.fillerConfig.Enabled || !d.Opener || e.patience <= 0 || !e.userOpen {
 		return
 	}
 	spec := e.liveSpeculation()

@@ -203,6 +203,9 @@ func prewarm(ctx context.Context, cfg config.Config, log *slog.Logger) {
 // waits on a synthesizer for words that never change. Nothing depends on it:
 // a session that finds the cache empty speaks as it always did and fills it.
 func warmPhrases(ctx context.Context, cfg config.Config, log *slog.Logger) {
+	if (!cfg.Duplex.Opener || !cfg.Duplex.PhraseCache) && duplex.PanelFillerEnabled(cfg) {
+		cfg.Duplex.Opener, cfg.Duplex.PhraseCache = true, true
+	}
 	if !cfg.Duplex.PhraseCache {
 		return
 	}

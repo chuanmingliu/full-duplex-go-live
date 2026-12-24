@@ -879,6 +879,11 @@ func (e *attrExpr) eval(sc *scope) (any, error) {
 		return nil, errAt(e.pos, "%s is undefined, so it has no %q", u.what(), e.name)
 	}
 	switch v := v.(type) {
+	case *namespace:
+		if item, ok := v.get(e.name); ok {
+			return item, nil
+		}
+		return undefined{name: e.name}, nil
 	case *dict:
 		if dictMethods[e.name] {
 			return &boundMethod{self: v, name: e.name}, nil
@@ -976,6 +981,40 @@ type callExpr struct {
 }
 
 func (e *callExpr) eval(sc *scope) (any, error) {
+	if n, ok := e.fn.(*nameExpr); ok {
+		switch n.name {
+		case "namespace":
+			if len(e.args) != 0 {
+				return nil, errAt(e.pos, "namespace takes keyword arguments")
+			}
+			_, kw, err := evalArgs(sc, nil, e.kwargs)
+			if err != nil {
+				return nil, err
+			}
+			ns := &namespace{&dict{}}
+			for k, v := range kw {
+				ns.set(k, v)
+			}
+			return ns, nil
+		case "range":
+			if len(e.args) != 1 || len(e.kwargs) != 0 {
+				return nil, errAt(e.pos, "range expects one integer")
+			}
+			v, err := e.args[0].eval(sc)
+			if err != nil {
+				return nil, err
+			}
+			size, ok := v.(int64)
+			if !ok || size < 0 || size > 64 {
+				return nil, errAt(e.pos, "range size must be 0–64")
+			}
+			items := make([]any, size)
+			for i := range items {
+				items[i] = int64(i)
+			}
+			return items, nil
+		}
+	}
 	fn, err := e.fn.eval(sc)
 	if err != nil {
 		return nil, err

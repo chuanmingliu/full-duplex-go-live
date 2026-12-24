@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "smooth-close",
+  "language": "zh-CN",
+  "persona": "你是车主。开场已请对方解释医保外用药。脚本会打断说明，表示你有事要忙，结束本次交谈。不问新问题，不要求继续，不改方案。若必须回应，只说再见。",
+  "goal": "告知对方现在忙，等告别后结束。",
+  "greeting": "医保外用药，三者、司机和乘客的保额分别怎么选？",
+  "actions": [
+    {
+      "id": "busy-close",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 17900,
+      "require_remote_speaking": true,
+      "kind": "speak",
+      "text": "我这会儿忙，先说到这儿吧。",
+      "max_hold_ms": 5000
+    }
+  ],
+  "facts": {},
+  "max_duration_ms": 46000,
+  "max_remote_turns": 80,
+  "answer_delay_ms": 700,
+  "idle_timeout_ms": 30000,
+  "ordinary_reply_quiet_ms": 2700,
+  "hangup_after_goal": false,
+  "retain_audio": false,
+  "retain_transcript": true,
+  "expected_outcome": "conversation"
+}

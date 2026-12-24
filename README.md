@@ -1,5 +1,43 @@
 # golive
 
+[![Built with Codex](https://img.shields.io/badge/Built_with-Codex-000000?style=flat)](https://openai.com/codex/)
+[![Built with Cursor](https://img.shields.io/badge/Built_with-Cursor-000000?style=flat)](https://cursor.com/)
+
+https://github.com/user-attachments/assets/37b17d29-3ef8-4bc5-aa58-8df145cac30a
+
+GoLive is a full-duplex voice agent that listens while it speaks and responds when the caller interrupts.
+
+Built by Xiaocui Tech.
+
+[Download the full-resolution demo (MP4, 6 min 13 s)](https://github.com/chuanmingliu/full-duplex-go-live/raw/refs/heads/master/demos/duplex-video/full-call.mp4)
+
+Synchronized captions and four tracks (Listen, Transcribe, Think, Speak) show where the voices overlap. Each interruption zooms in on the time from caller onset to the cut command and from the command to the end of the assistant’s audio. Red text marks words that never played.
+
+**About the demo data**
+
+The demos use fictitious customer details and contain no real customer’s personally identifiable information (PII). All coverage limits, premiums, taxes, and quoted totals are fabricated for demonstration only. Each demo draws on a real-world business scenario, such as preparing a vehicle insurance quote or revising it when a caller changes coverage.
+
+For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
+
+## Recent feature highlights
+
+1. **MCP Events for quotations.** A caller can ask Xiaocui her name while the CRM compares two plans. When the signed callback arrives, she gives both prices and the difference in one turn.
+
+2. **MCP Code Mode.** On the opt-in `/mcp/code` endpoint, a client can discover the quotation tool, inspect its signature, and call it from JavaScript. The workflow returns only the results the client selects.
+
+3. **Spoken backchannels.** Xiaocui can give a brief confirmation while the caller continues speaking. The playback timeline shows when she acknowledges the caller and when she starts her reply.
+
+4. **Memory across calls.** Save a caller’s preference for weekday afternoon callbacks in their CRM record. A later call can use that preference, and an operator can see where it came from and how it changed.
+
+5. **Scheduled outbound calls.** Set up a recurring follow-up for a caller who has given consent, or import schedules for multiple leads from a CSV. Xiaocui receives the instructions for that call’s purpose when it’s time to dial.
+
+`codex/telephony-latency` is the active branch for optimizing the original
+GoLive service through **Active Call**. Shared improvements from the SIP/RTP
+exploration are documented in the [integration notes](docs/telephony/2026-11-01-active-call-integration.md).
+Use [CALL-OPERATIONS.md](CALL-OPERATIONS.md) for calls, recording and analysis.
+The [GoLive plugin](plugins/golive/README.md) packages the existing service as
+an MCP server with Codex/Claude plugin manifests and call, review and optimization skills.
+
 A full-duplex realtime audio service in Go.
 
 It speaks the **gpt-live-1 event protocol** over a WebSocket, and simulates
@@ -60,6 +98,11 @@ generation or a beat of delay, never a wrong answer.
 ---
 
 ## Architecture
+
+Explore the [interactive system map and component guides](docs/architecture/README.md),
+including a [detailed ASR → LLM → TTS walkthrough](docs/architecture/07-streaming-coordination.md)
+covering speculative preparation, turn commitment, streamed playback and interruptions.
+The [user memory guide](docs/services/user-memory.md) covers transcript labeling, OpenViking archives and tracing recalled facts to calls.
 
 ```
                         ┌──────────── session (WebSocket) ────────────┐

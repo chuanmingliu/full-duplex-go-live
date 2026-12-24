@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "smooth-quote",
+  "language": "zh-CN",
+  "persona": "你是车主。先问保障期限，脚本会替你澄清你问的是价格。请等报价读完，不要打断明细，不要催促或提示继续。如果对方还要你先选方案，只说一次按默认方案报价。听完再一次只问一个简短的车险问题，语气自然，别重复确认或复述数字。可以问三者险上限、驾乘险、医保外用药、免赔额、剐蹭、报案、拍照、定损、维修、赔付、续保、保单、发票、过户、车船税、异地维修、救援、补办、批改、赔款进度、涉水、玻璃、续保折扣、保单生效、里程。不购买，不提供个人信息。",
+  "goal": "听清默认报价和各项保障后，再咨询二十五个不同的车险问题。",
+  "greeting": "车险是保多少天？",
+  "actions": [
+    {
+      "id": "clarify-price",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 16000,
+      "require_remote_speaking": false,
+      "kind": "speak",
+      "text": "我知道，我说多少钱？",
+      "max_hold_ms": 5000
+    }
+  ],
+  "facts": {},
+  "max_duration_ms": 300000,
+  "max_remote_turns": 80,
+  "answer_delay_ms": 700,
+  "idle_timeout_ms": 30000,
+  "ordinary_reply_quiet_ms": 2700,
+  "hangup_after_goal": false,
+  "retain_audio": false,
+  "retain_transcript": true,
+  "expected_outcome": "conversation"
+}

@@ -21,7 +21,7 @@ import (
 // is in hand ~210 ms after the last sound — and early enough to abandon an
 // answer, which takes ~650 ms more to become audio. So every turn begun on
 // the caller's words is also noted here with the span of audio it answers
-// (focusNote), and on each tick the span's attribution is asked for
+// (focusNote), and on new labels or each tick the span's attribution is asked for
 // (judgeFocus): once most of it is labelled, an utterance that was mostly
 // another voice's, with the primary silent, has its answer abandoned — before
 // the first audio when that is still possible, with a "too late" in the log
@@ -116,8 +116,26 @@ func (e *Engine) startFocus(ctx context.Context) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
-		focus.Run(ctx, client, fs.tracker, nil)
+		focus.Run(ctx, client, fs.tracker, func(focus.Frame) {
+			// Observe has already updated the locked tracker. One wakeup covers
+			// a burst of labels; never queue one closure per model frame.
+			select {
+			case e.focusReady <- struct{}{}:
+			default:
+			}
+		})
 	}()
+}
+
+// The same evidence gates as the audio/timer paths, now also run when the
+// awaited evidence arrives. This does not guess the caller's identity, shorten
+// a hold, or bypass transcript/backchannel checks. All state remains loop-owned.
+func (e *Engine) onFocusEvidence() {
+	e.maybeEarlyFinal()
+	e.expireHold()
+	e.judgeUtteranceFocus()
+	e.judgeFocus()
+	e.maybeCloseOnCallerQuiet()
 }
 
 func (e *Engine) focusVetoShare() float64 {
@@ -188,6 +206,49 @@ func (e *Engine) focusUtteranceClosed(endMS int64) {
 	}
 }
 
+// A playback cut masks the just-played audio and its echo tail. That can
+// remove the very caller frames that justified yielding. Check the same
+// span with the echo speaker excluded before cancelling the reply.
+func (e *Engine) focusAnswerAttribution(start, end int64) focus.Attribution {
+	tr := e.focus.tracker
+	a := tr.Attribute(start, end)
+	if a.Known && a.Primary == 0 && a.VoicedMS >= e.focusMinVoicedMS() && a.Others >= e.focusVetoShare() {
+		if over := tr.AttributeOver(start, end); callerSpeaksOver(over) {
+			return over
+		}
+	}
+	return a
+}
+
+// A low caller share at the quiet-close check is provisional. The line
+// stayed open, so use the final labels before discarding the transcript.
+// Require unmasked caller speech. A brief late interjection in a background
+// announcement alone is insufficient.
+func (e *Engine) focusRecheckQuietClose() {
+	if !e.uttQuietIgnored || !e.ignoring() || e.focus == nil || e.hold != nil {
+		return
+	}
+	tr := e.focus.tracker
+	start, end := e.utterStartMS, e.speechEndMS
+	a := tr.Attribute(start, end)
+	if !a.Known || a.Coverage < 0.8 || a.Primary*float64(a.VoicedMS) < 160 {
+		return
+	}
+	if a.Primary < quietCloseIgnoreShare && !callerSpeaksOver(a) {
+		// The caller may have begun the request, or continued directly
+		// across a split after speaking over playback.
+		first := tr.Attribute(start, min(start+1000, end))
+		if first.Primary*float64(first.VoicedMS) < 160 {
+			from := max(0, start-2000)
+			if !tr.MaskedWithin(from, start) || !callerSpeaksOver(tr.AttributeOver(from, start)) {
+				return
+			}
+		}
+	}
+	e.uttVerdict = uttCaller
+	e.log.Info("focus: retained caller speech at final close", "primary_share", round2(a.Primary), "voiced_ms", a.VoicedMS)
+}
+
 // judgeFocus is called on each tick.
 func (e *Engine) judgeFocus() {
 	fs := e.focus
@@ -204,7 +265,7 @@ func (e *Engine) judgeFocus() {
 		if p.open {
 			endMS = now
 		}
-		a := fs.tracker.Attribute(p.startMS, endMS)
+		a := e.focusAnswerAttribution(p.startMS, endMS)
 		labelledTo := fs.tracker.LabelledTo()
 		if !a.Known {
 			if labelledTo > endMS+1500 {
@@ -272,6 +333,9 @@ func (e *Engine) vetoTurn(turn *Turn) {
 	}
 	e.recordedUser[turn.ID] = true
 	if e.lastCommitted == turn {
+		if e.pendingInterruption == nil {
+			e.pendingInterruption = turn.interruption
+		}
 		e.lastCommitted = nil
 	}
 	if e.liveSpeculation() == turn {
@@ -347,7 +411,7 @@ func (e *Engine) focusBargeInWait() time.Duration {
 // later was let go at the quiet close as mostly another voice's — the caller
 // heard the answer stop and nothing follow (ISS-055).
 func callerSpeaksOver(a focus.Attribution) bool {
-	primaryMS := int64(a.Primary * float64(a.VoicedMS))
+	primaryMS := a.PrimaryMS
 	return primaryMS >= 400 || (primaryMS >= 160 && a.Primary >= a.Others)
 }
 
@@ -361,7 +425,7 @@ func (e *Engine) judgeBargeInFocus(text string) bargeInVerdict {
 	echo := fs.tracker.Echo()
 	waited := time.Since(h.started)
 	verdict, why := bargeInYield, ""
-	primaryMS := int64(a.Primary * float64(a.VoicedMS))
+	primaryMS := a.PrimaryMS
 	switch {
 	case !a.Known:
 		why = "no primary speaker known yet"
@@ -576,13 +640,12 @@ func (e *Engine) judgeUtteranceFocus() {
 	if !a.Known {
 		return
 	}
-	primaryMS := int64(a.Primary * float64(a.VoicedMS))
+	primaryMS := a.PrimaryMS
 	switch {
 	case primaryMS >= 160 && (!e.speaking.Load() || e.uttVerdict != uttIgnored || callerSpeaksOver(a)):
 		if e.uttVerdict == uttIgnored {
 			if e.uttQuietIgnored {
-				// Already taken up once and let go at the quiet close as
-				// mostly another voice's; the share only falls from here.
+				// Wait for the final span before reconsidering a quiet-close veto.
 				return
 			}
 			e.log.Info("focus: the caller's voice joined the utterance; taking it up", "primary_ms", primaryMS, "span_ms", span)

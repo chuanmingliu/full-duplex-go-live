@@ -27,8 +27,9 @@ import (
 
 // Template is a template parsed and ready to render.
 type Template struct {
-	nodes []node
-	src   string
+	nodes   []node
+	src     string
+	bounded bool
 }
 
 // Error is a template that could not be parsed or rendered, and where.
@@ -73,6 +74,10 @@ func Parse(src string) (*Template, error) {
 // printed, false where it is tested, an error where something is asked of it.
 func (t *Template) Render(vars map[string]any) (string, error) {
 	sc := &scope{vars: map[string]any{}}
+	if t.bounded {
+		steps := 8192
+		sc.steps = &steps
+	}
 	for k, v := range vars {
 		sc.vars[k] = normalize(v)
 	}
@@ -290,6 +295,14 @@ type ifNode struct {
 	orelse []node
 	pos    int
 }
+
+func validSetTarget(name string) bool {
+	base, attr, dotted := strings.Cut(name, ".")
+	return isName(base) && (!dotted || isName(attr))
+}
+
+type namespace struct{ *dict }
+
 type setNode struct {
 	name string
 	e    expr
@@ -345,7 +358,7 @@ func (p *blockParser) until() ([]node, *blockEnd, error) {
 			case "set":
 				name, value, ok := strings.Cut(rest, "=")
 				name = strings.TrimSpace(name)
-				if !ok || !isName(name) {
+				if !ok || !validSetTarget(name) {
 					return nil, nil, errAt(c.pos, "{%% set %%} must be {%% set name = expression %%}; block sets and several names at once are not supported")
 				}
 				// "=" may be the first of "==" only inside the expression.
@@ -504,6 +517,7 @@ func isName(s string) bool {
 type scope struct {
 	vars   map[string]any
 	parent *scope
+	steps  *int
 }
 
 func (s *scope) get(name string) (any, bool) {
@@ -517,6 +531,12 @@ func (s *scope) get(name string) (any, bool) {
 
 func renderNodes(nodes []node, sc *scope, b *strings.Builder) error {
 	for _, n := range nodes {
+		if sc.steps != nil {
+			*sc.steps--
+			if *sc.steps < 0 || b.Len() > 8192 {
+				return fmt.Errorf("user prompt render budget exceeded")
+			}
+		}
 		switch n := n.(type) {
 		case textNode:
 			b.WriteString(n.text)
@@ -531,7 +551,16 @@ func renderNodes(nodes []node, sc *scope, b *strings.Builder) error {
 			if err != nil {
 				return err
 			}
-			sc.vars[n.name] = v
+			if base, attr, dotted := strings.Cut(n.name, "."); dotted {
+				obj, _ := sc.get(base)
+				ns, ok := obj.(*namespace)
+				if !ok {
+					return errAt(n.pos, "attribute assignment requires a namespace")
+				}
+				ns.set(attr, v)
+			} else {
+				sc.vars[n.name] = v
+			}
 		case ifNode:
 			done := false
 			for i, cond := range n.conds {
@@ -557,6 +586,15 @@ func renderNodes(nodes []node, sc *scope, b *strings.Builder) error {
 			if err != nil {
 				return err
 			}
+			if sc.steps != nil {
+				nitems, err := length(v, n.pos)
+				if err != nil {
+					return err
+				}
+				if nitems > 128 {
+					return errAt(n.pos, "user prompt loop exceeds 128 items")
+				}
+			}
 			items, err := iterate(v, n.pos)
 			if err != nil {
 				return err
@@ -568,7 +606,7 @@ func renderNodes(nodes []node, sc *scope, b *strings.Builder) error {
 				continue
 			}
 			for i, item := range items {
-				inner := &scope{vars: map[string]any{}, parent: sc}
+				inner := &scope{vars: map[string]any{}, parent: sc, steps: sc.steps}
 				if len(n.names) == 1 {
 					inner.vars[n.names[0]] = item
 				} else {
