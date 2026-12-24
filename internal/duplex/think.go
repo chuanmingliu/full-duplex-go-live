@@ -88,7 +88,7 @@ func (p *pendingResponse) missing() []string {
 // backendJob is one streaming completion and where its results belong.
 type backendJob struct {
 	directReply  string
-	blockPitch   bool
+	phoneFilter  phoneReply
 	request      string // newest caller input, captured on the loop for skill selection
 	turn         *Turn
 	delegationID string
@@ -289,7 +289,7 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	e.respSeq++
 	job := backendJob{
 		directReply:  e.directQuoteReply(turn),
-		blockPitch:   !front && e.quoteConversation() && blockChannelPitch(turn.originalRequest()),
+		phoneFilter:  newPhoneReply(!front && e.quoteConversation() && blockChannelPitch(turn.originalRequest()), turn.originalRequest()),
 		turn:         turn,
 		request:      e.currentRequest(turn),
 		delegationID: delegationIDOf(turn),
@@ -298,6 +298,10 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 		asyncRecall:  e.workingMemoryRecall.registration.Enabled,
 	}
 
+	// Only actual caller and playback history belong to the filter. The CRM
+	// renderer appends business guidance to the latest caller message and
+	// would otherwise break the continuity of a corrected question.
+	job.phoneFilter.readHistory(e.history)
 	if !front && reason == "tool_result" && turn.quotePrompt != "" {
 		job.directReply = turn.quotePrompt
 	}
@@ -655,8 +659,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	fixedBytes := full.Len()
 
 	guard := e.streamingGuard.Stream()
-	filter := newPhoneReply(job.blockPitch, turn.originalRequest())
-	filter.readHistory(req.Messages)
+	filter := job.phoneFilter
 	emitText := func(text string) {
 		if text == "" {
 			return

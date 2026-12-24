@@ -48,6 +48,20 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 		t.Fatal("stale revision")
 	}
 	ts.quoteRevisionSerial--
+	ts.lastResult = nil
+	p.calls[0] = revisionCall("{}")
+	task.Request.Arguments = []byte("{}")
+	for _, q := range []string{"我说多少钱？", "先按默认方案报个总价吧。"} {
+		p.turn.Transcript = q
+		if e.runningQuoteReply(p) == "" || e.quoteAckGrace(p) >= ackGrace {
+			t.Errorf("missed price-only task: %s", q)
+		}
+	}
+	p.turn.Transcript = "报价，另外保额是什么意思？"
+	if e.runningQuoteReply(p) != "" {
+		t.Fatal("lost an independent explanation")
+	}
+	p.turn.Transcript = "我说多少钱？"
 	delete(ts.tasks, task.ID)
 	if e.runningQuoteReply(p) != "" {
 		t.Fatal("waiting speech after completion")

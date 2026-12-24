@@ -31,7 +31,7 @@ func checkoutQuestion(text string) bool {
 	return checkoutHow.MatchString(text) && !checkoutDecline.MatchString(text)
 }
 
-// Read only the immutable request sent to this completion. Do not infer
+// Read the unrendered user and assistant messages on the engine loop. Never infer
 // consent from an assistant suggestion or from the selected skill.
 func (f *phoneReply) readHistory(messages []provider.Message) {
 	if !f.enabled {
@@ -57,12 +57,13 @@ func (f *phoneReply) readHistory(messages []provider.Message) {
 			text := NormalizePhrase(m.Content)
 			if declinedChannel.MatchString(text) {
 				f.checkout = false
+				f.claimNavigation = false
 			}
 			if !checkoutQuestion(text) {
 				sameQuestion = false
 			}
 		}
-		if f.previous != "" && !f.checkout && !sameQuestion {
+		if f.previous != "" && !f.checkout && !f.claimNavigation && !sameQuestion {
 			return
 		}
 	}
@@ -74,8 +75,8 @@ const checkoutSteps = "先核对车辆信息、险种和保费，确认无误后
 // New subjects reset this short history, but do not erase a channel refusal.
 var checkoutHelp = [...]string{
 	checkoutSteps,
-	"您是还没找到投保入口，还是到了付款这一步？",
 	"从您选好的报价方案进入投保，检查投保信息后再确认支付。",
+	"您是还没找到投保入口，还是到了付款这一步？",
 }
 
 func (f *phoneReply) fallback(input string) string {

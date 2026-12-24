@@ -25,7 +25,7 @@ var documentProcedure = regexp.MustCompile(documentName + ".{0,6}" + documentHow
 // and a previous sales suggestion are not requests from the caller.
 func blockChannelPitch(input string) bool {
 	text := NormalizePhrase(input)
-	if channelRefusal.MatchString(text) || checkoutQuestion(text) || checkoutDecline.MatchString(text) {
+	if channelRefusal.MatchString(text) || claimQuestion(text) || checkoutQuestion(text) || checkoutDecline.MatchString(text) {
 		return true
 	}
 	if documentProcedure.MatchString(text) && !documentPitch.MatchString(text) {
@@ -38,20 +38,22 @@ func blockChannelPitch(input string) bool {
 // recovery. Keep a leading acknowledgement with its clause so removing a
 // pitch cannot leave the caller with only "好的，".
 type phoneReply struct {
-	comparison   *spokenComparison
-	enabled      bool
-	document     bool
-	purchase     bool // explicit question about how to place an order
-	checkout     bool // self-service steps still allowed in this sentence
-	previous     string
-	checkoutUsed [len(checkoutHelp)]bool
-	clarified    bool
-	pending      string
-	lead         string
-	conditional  bool
-	sent         bool
-	stopped      bool
-	afterClause  bool
+	claimRequest    string
+	claimNavigation bool
+	comparison      *spokenComparison
+	enabled         bool
+	document        bool
+	purchase        bool // explicit question about how to place an order
+	checkout        bool // self-service steps still allowed in this sentence
+	previous        string
+	checkoutUsed    [len(checkoutHelp)]bool
+	clarified       bool
+	pending         string
+	lead            string
+	conditional     bool
+	sent            bool
+	stopped         bool
+	afterClause     bool
 }
 
 func newPhoneReply(enabled bool, input string) phoneReply {
@@ -59,6 +61,10 @@ func newPhoneReply(enabled bool, input string) phoneReply {
 	if enabled {
 		text := NormalizePhrase(input)
 		f.comparison = simpleSpokenComparison(input)
+		if claimQuestion(text) {
+			f.claimRequest = text
+			f.claimNavigation = !channelRefusal.MatchString(text)
+		}
 		f.purchase = checkoutQuestion(text)
 		f.checkout = f.purchase && !channelRefusal.MatchString(text)
 		f.document = !channelRefusal.MatchString(text) && documentProcedure.MatchString(text)
@@ -86,8 +92,9 @@ func (f *phoneReply) push(text string, final bool) string {
 	var out strings.Builder
 	for _, r := range text {
 		f.pending += string(r)
-		if (f.purchase && (checkoutPitch.MatchString(f.pending) || emptyInvitation.MatchString(f.pending))) ||
-			(!f.checkout && channelWords.MatchString(f.pending) && (!f.document || documentPitch.MatchString(f.pending))) {
+		if ((f.purchase || f.claimRequest != "") && (checkoutPitch.MatchString(f.pending) || emptyInvitation.MatchString(f.pending))) ||
+			(f.claimRequest != "" && (documentPitch.MatchString(f.pending) || claimPromotion.MatchString(f.pending))) ||
+			(!f.checkout && !f.claimNavigation && channelWords.MatchString(f.pending) && (!f.document || documentPitch.MatchString(f.pending))) {
 			f.pending = ""
 			f.stopped = true
 			break
@@ -101,13 +108,17 @@ func (f *phoneReply) push(text string, final bool) string {
 		// After the first clause the synthesizer can already be playing.
 		// Buffer the next clause across deltas so an app name late in a
 		// sentence cannot slip out in separate chunks.
-		holdClause := (f.afterClause || f.purchase || f.lead != "") && len(f.pending) < 144
+		holdClause := (f.afterClause || f.purchase || f.claimRequest != "" || f.lead != "") && len(f.pending) < 144
 		holdLead := len(f.pending) < 48 && (channelLead.MatchString(f.pending) || documentLead.MatchString(f.pending))
 		if !boundary && (holdClause || holdLead) {
 			continue
 		}
+		if boundary && f.claimEcho(f.pending) {
+			f.pending = ""
+			continue
+		}
 		if strings.ContainsRune("。！？；!?;\n", r) && !bareReply.MatchString(NormalizePhrase(f.pending)) {
-			f.document, f.checkout = false, false
+			f.document, f.checkout, f.claimNavigation = false, false, false
 		}
 		// An introductory condition has no independent meaning if its
 		// consequence is removed. Keep it attached to the next clause.
@@ -130,6 +141,9 @@ func (f *phoneReply) push(text string, final bool) string {
 		}
 		f.pending = ""
 	}
+	if final && f.claimEcho(f.pending) {
+		f.stopped = true
+	}
 	if final && f.conditional && NormalizePhrase(f.pending) == "" {
 		// Generation can stop right after a comma, including on tool use.
 		f.stopped = true
@@ -148,6 +162,9 @@ func (f *phoneReply) finish(input string, needsReply bool) string {
 	tail := f.push("", true)
 	if !f.enabled || f.sent || !needsReply {
 		return tail
+	}
+	if f.claimRequest != "" && (f.stopped || bareReply.MatchString(NormalizePhrase(tail))) {
+		return f.claimFallback()
 	}
 	if f.stopped || (rejoined.MatchString(NormalizePhrase(input)) && bareReply.MatchString(NormalizePhrase(tail))) ||
 		(f.purchase && (tail == "" || bareReply.MatchString(NormalizePhrase(tail)))) {

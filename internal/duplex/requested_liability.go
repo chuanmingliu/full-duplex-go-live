@@ -53,7 +53,7 @@ func canonicalLiabilityAmount(amount string) string {
 
 // A shorthand choice is only meaningful within a comparison. Keep the
 // question punctuation: "选三百万的吧？" is not a decision.
-var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是[，, ]*)?|定)((?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
+var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是)?|定)[，,、 ]*((?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
 
 func spokenComparisonChoice(text string) string {
 	match := comparisonChoice.FindStringSubmatch(strings.TrimSpace(text))
@@ -63,14 +63,21 @@ func spokenComparisonChoice(text string) string {
 	return canonicalLiabilityAmount(match[1])
 }
 
+// ASR can finalize the name of the coverage before the requested options.
+// Carry only an explicit comparison into the immediately following list.
+var liabilityComparisonLead = regexp.MustCompile(`^(?:我|那|想|要|请|麻烦|你|帮我|给我|先)*(?:比较|对比)(?:一下)?(?:第三者责任险|三者险?)$`)
+
 // Keep the customer's explicit liability request across short follow-ups.
 // Other products and riders have independent limits.
 type liabilityRequest struct {
-	tiers      []string
-	restricted bool
+	awaitingTiers bool
+	tiers         []string
+	restricted    bool
 }
 
 func (r *liabilityRequest) hear(text string, options []string) {
+	continuation := r.awaitingTiers
+	r.awaitingTiers = false
 	if len(options) == 0 {
 		return
 	}
@@ -84,7 +91,11 @@ func (r *liabilityRequest) hear(text string, options []string) {
 	}
 	named := strings.Contains(text, "三者") || strings.Contains(text, "第三者")
 	amounts := spokenLimits(text)
-	if len(amounts) == 0 || (!named && len(r.tiers) == 0) {
+	if len(amounts) == 0 {
+		r.awaitingTiers = named && liabilityComparisonLead.MatchString(NormalizePhrase(text))
+		return
+	}
+	if !named && len(r.tiers) == 0 && !(continuation && len(amounts) >= 2) {
 		return
 	}
 	// A question about an offered ceiling gives no permission to price it.

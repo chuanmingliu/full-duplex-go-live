@@ -171,3 +171,105 @@ func TestQuoteComparisonSelectsMatchingVariant(t *testing.T) {
 		t.Fatal(reply)
 	}
 }
+
+// Replay the ASR finals as separate caller turns. The tool arguments first omit
+// a comparison tier, then replay both variants despite the caller's choice.
+func TestQuoteComparisonSplitASRServerDispatch(t *testing.T) {
+	opts := quoteConfig()
+	c := newCollector(opts.Cfg.ClientRate)
+	q := &blockedRevisionQuote{requests: make(chan tools.Request, 4)}
+	e := startQuoteEngine(t, opts, Deps{ASR: newTrailingASR(""), LLM: &quoteLLM{}, Emit: c.emit}, q)
+	e.SeedMemory(map[string]any{"quote": map[string]any{"三者险": "200万", "车损险": true, "交强险": true}})
+	e.post(func() {
+		e.userOpen = true // leave speech continuations queued; inspect the server calls
+		tool := e.tools.byName["quote_total"]
+		tool.Speech = &tools.QuoteSpeech{ConfirmRevisions: true}
+		e.tools.byName[tool.Name] = tool
+		e.tools.quotedSelection = true
+		e.tools.quoteBrief = &tools.QuoteBrief{Plan: "motor", Plans: map[string]tools.QuoteSelectionSchema{
+			"motor": {Options: map[string][]string{"三者险": {"200万", "300万", "400万"}, thirdPartyMedical: {"共享保额"}, driverMedical: {"共享保额"}, passengerMedical: {"共享保额"}}},
+		}}
+	})
+	type step struct {
+		pending *pendingQuoteRevision
+		forced  bool
+	}
+	run := func(text, args string) step {
+		t.Helper()
+		done := make(chan step, 1)
+		e.post(func() {
+			e.requestedLiability.hear(text, e.liabilityOptions())
+			turn := e.tracker.Begin(text, false)
+			e.commitTurn(turn)
+			req := provider.LLMRequest{Tools: []json.RawMessage{json.RawMessage(`{}`)}}
+			e.applyQuoteTurnPolicy(turn, &req)
+			if args != "" {
+				call := revisionCall(args)
+				call.ID = "quote_" + turn.ID
+				e.onServerCalls(backendJob{turn: turn}, []provider.ToolCall{call})
+			} else {
+				e.ensureUserRecorded(turn)
+			}
+			done <- step{e.tools.quoteRevision, req.ToolChoice != nil}
+		})
+		return <-done
+	}
+	run("我想比较一下，三者险。", "")
+	comparison := run("三百万和，四百万，其他都不变，分别多少钱？", `{"config":{"三者险":"400万"}}`).pending
+	if comparison == nil || len(comparison.Configs) != 2 {
+		t.Fatalf("split comparison lost tiers: %+v", comparison)
+	}
+	run("没有其他调整了。", "")
+	run("麻烦报一下。", confirmationArgs(comparison.ID, "confirm"))
+	compared := revisionRequest(t, q)
+	if !strings.Contains(string(compared.Memory), `"三者险":"200万"`) {
+		t.Fatal("preview selected a policy", string(compared.Memory))
+	}
+	// The returned comparison refers to the exact arguments sent to the executor.
+	e.post(func() {
+		e.tools.lastResult = &tools.Task{Tool: e.tools.byName["quote_total"], Request: compared, Result: tools.Result{Output: json.RawMessage(`{"status":"quote"}`)}}
+	})
+	run("你叫什么名字？", "")
+	choice := run("那就选，三百万吧。", string(compared.Arguments))
+	if !choice.forced || choice.pending == nil || len(choice.pending.Configs) != 0 || choice.pending.Config["三者险"] != "300万" {
+		t.Fatalf("missing single choice: forced=%t pending=%+v", choice.forced, choice.pending)
+	}
+	run("医保外用药，怎么选？", "")
+	added := run("三项都按共享保额，加上。", `{"config":{"医保外用药责任险-三者":"共享保额","医保外用药责任险-司机":"共享保额","医保外用药责任险-乘客":"共享保额"}}`).pending
+	if added == nil || len(added.Config) != 4 || added.Config["三者险"] != "300万" {
+		t.Fatalf("lost choice on rider addition: %+v", added)
+	}
+	run("没有了。", confirmationArgs(added.ID, "confirm"))
+	final := revisionRequest(t, q)
+	var args struct {
+		Config  map[string]any
+		Configs []map[string]any
+	}
+	if json.Unmarshal(final.Arguments, &args) != nil || len(args.Configs) != 0 || args.Config["三者险"] != "300万" || args.Config["车损险"] != true || args.Config["交强险"] != true {
+		t.Fatal("changed original plan or lost selected tier", string(final.Arguments))
+	}
+	for _, rider := range []string{thirdPartyMedical, driverMedical, passengerMedical} {
+		if args.Config[rider] != "共享保额" {
+			t.Fatalf("missing %s: %s", rider, final.Arguments)
+		}
+	}
+}
+
+func TestQuoteComparisonLeadExpires(t *testing.T) {
+	opts := []string{"300万", "400万"}
+	for _, lead := range [][]string{{"我不想比较三者险。"}, {"我想比较一下，三者险。", "医保外用药呢？"}, {"我想比较一下，三者险。", "你叫什么名字？"}} {
+		var r liabilityRequest
+		for _, text := range lead {
+			r.hear(text, opts)
+		}
+		r.hear("三百万和四百万。", opts)
+		if len(r.tiers) != 0 {
+			t.Errorf("new limits bound to unrelated context %v", lead)
+		}
+	}
+	for _, text := range []string{"我不选，三百万。", "那就选，三百万吗？", "选，三百万还是四百万？"} {
+		if tier := spokenComparisonChoice(text); tier != "" {
+			t.Errorf("%q bound to %s", text, tier)
+		}
+	}
+}
