@@ -60,6 +60,23 @@ func linePriceReply(raw []byte, input string) string {
 	return ""
 }
 
+// While a confirmed total is playing, a plain "I'll wait" asks for no
+// new content. Acknowledge it locally and let maybeResumeQuoteTotal use
+// the actual completed coverage and price receipts after that turn ends.
+func (e *Engine) waitingDuringQuote(turn *Turn) bool {
+	ts := e.tools
+	if !quoteWaitAck.MatchString(NormalizePhrase(turn.Transcript)) || ts.quoteRevision != nil || len(ts.unresolvedQuoteRequests) != 0 || e.pendingQuoteID() != "" {
+		return false
+	}
+	d := e.currentQuoteDelivery()
+	if d == nil || d.total.owner == "" || d.total.amount == "" || (!d.automaticContinuation() && !(d.status == "pending" && d.total.pending)) ||
+		d.task.Cancelled() || (ts.quoteTaskID != "" && (ts.quoteTaskID != d.task.ID || ts.quoteTaskRevision != ts.quoteRevisionSerial)) {
+		return false
+	}
+	cp := turn.interruption
+	return cp == nil || cp.ItemID == d.total.owner || cp.ItemID == d.initialTurn
+}
+
 func (e *Engine) directQuoteReply(turn *Turn) string {
 	if turn == nil || !e.quoteConversation() {
 		return ""
@@ -73,6 +90,10 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 			return ""
 		}
 		return e.repeatPriceReply(turn)
+	}
+	if e.waitingDuringQuote(turn) {
+		turn.ackOnly = true
+		return "好。"
 	}
 	if reply := e.pendingQuoteDirection(turn); reply != "" {
 		turn.ackOnly = true

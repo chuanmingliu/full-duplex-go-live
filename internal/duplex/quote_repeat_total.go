@@ -20,7 +20,7 @@ var repeatPlanTotal = regexp.MustCompile(
 // Require a price noun, not just "报一下" or "多少钱" after a split topic.
 var shortPriceRequest = regexp.MustCompile(
 	`^(?:嗯|好(?:的|吧)?|行|那|请|麻烦|你|您|帮我|给我|先|就|直接|我说|我问的是)*` +
-		`(?:(?:报|算|查|说)(?:一下|下|个)?(?:价|价格|总价|保费|总保费)|报价(?:一下|下)?|(?:报价|总价|总保费)(?:是多少|多少|多少钱|是多少钱|呢))` +
+		`(?:按(?:这个|这份|刚才的)(?:方案)?(?:重新|再)?)?(?:(?:报|算|查|说)(?:一下|下|个)?(?:价|价格|总价|保费|总保费)|报价(?:一下|下)?|(?:报价|总价|总保费)(?:是多少|多少|多少钱|是多少钱|呢))` +
 		`(?:啊|吧|呀|呢|就行)?$`)
 
 var totalSeparators = strings.NewReplacer("，", "", ",", "", " ", "")
@@ -118,6 +118,9 @@ func (e *Engine) retireRepeatedTotals() {
 
 func (e *Engine) repeatPriceReply(turn *Turn) string {
 	id := e.repeatedTotalTask(turn.originalRequest())
+	if id == "" && quoteWaitAck.MatchString(NormalizePhrase(turn.originalRequest())) {
+		id = e.quoteWaitTask(turn.originalRequest())
+	}
 	if id == "" || (turn.waitingTask != "" && turn.waitingTask != id) {
 		return ""
 	}

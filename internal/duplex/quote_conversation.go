@@ -46,14 +46,18 @@ func quoteReplyNote(messages []provider.Message) string {
 // finish with a change, a cancellation or a separate question.
 var waitingForQuote = regexp.MustCompile(`^(?:嗯嗯?|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?等(?:你|您)?(?:着|一下|结果|报价|一会儿)?|(?:报价|保费|结果)?(?:算好|出来|好|算完)(?:了吗|没|没有)|还要等多久)(?:啊|呢|吧|哈)?$`)
 
+// A caller may omit 我. Require a listener or an explicit result after 等;
+// bare 等一下 is a pause command, not permission to keep reading.
+var quoteWaitAck = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?)?等(?:(?:您|你)(?:的?(?:报价|结果|报个价|报价格))?|报价|结果)(?:啊|呢|吧|哈)?$`)
+
 // Waiting for an existing callback does not ask for a new calculation.
 // A stated number of prices must agree with the submitted comparison.
-var waitForDelivery = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(?:我(?:就|先)?等(?:你|您)(?:给我|帮我)?(?:报|说|告诉我)(?:一下)?(?:这)?(?:([两二三四五六七八九2-9])(?:个|档|份)的?)?(?:价格|报价|结果|保费|总价)|(?:你|您)?(?:算好|算完|核算好)(?:了|后|以后)?(?:就|再)?(?:告诉我|通知我|跟我说)(?:一声|一下|结果|价格)?)(?:啊|呢|吧|哈)?$`)
+var waitForDelivery = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(?:(?:我(?:就|先)?)?等(?:你|您)(?:给我|帮我)?(?:报|说|告诉我)(?:一下)?(?:这)?(?:([两二三四五六七八九2-9])(?:个|档|份)的?)?(?:价格|报价|结果|保费|总价)|(?:你|您)?(?:算好|算完|核算好)(?:了|后|以后)?(?:就|再)?(?:告诉我|通知我|跟我说)(?:一声|一下|结果|价格)?)(?:啊|呢|吧|哈)?$`)
 
 func (e *Engine) quoteWaitTask(text string) string {
 	text = NormalizePhrase(text)
 	wait := waitForDelivery.FindStringSubmatch(text)
-	if wait == nil && !waitingForQuote.MatchString(text) {
+	if wait == nil && !waitingForQuote.MatchString(text) && !quoteWaitAck.MatchString(text) {
 		return ""
 	}
 	task := e.currentQuoteTask()

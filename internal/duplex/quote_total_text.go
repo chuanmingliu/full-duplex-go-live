@@ -38,11 +38,14 @@ func recoverableQuoteTotal(task *tools.Task) string {
 }
 
 var (
-	quoteNumberToken  = regexp.MustCompile(`[0-9十百千万亿]+(?:,[0-9]{3})*(?:[.][0-9]+)?`)
-	quoteLimitPrefix  = regexp.MustCompile(`(?:保额|额度|限额|赔偿上限|保障金额|最多赔|最高赔|保到)(?:是|为|有|到|可达)?[：:]?(?:人民币|￥|¥)?$`)
-	quoteTotalPrefix  = regexp.MustCompile(`(?:总价|总额|总保费|保费合计|合计|总计|共计|1共|总共|加起来|人民币|￥|¥)(?:是|为|要|算下来)?[：:]?$`)
-	quoteAmountEnd    = regexp.MustCompile(`^(?:$|[。，！；！？,;!?]|左右|整|了)`)
-	quoteLimitSuffix  = regexp.MustCompile(`^(?:元|块)(?:的)?(?:保额|额度|限额|保障)`)
+	quoteNumberToken = regexp.MustCompile(`[0-9十百千万亿]+(?:,[0-9]{3})*(?:[.][0-9]+)?`)
+	quoteLimitPrefix = regexp.MustCompile(`(?:保额|额度|限额|赔偿上限|保障金额|最多赔|最高赔|保到)(?:是|为|有|到|可达)?[：:]?(?:人民币|￥|¥)?$`)
+	quoteTotalPrefix = regexp.MustCompile(`(?:总价|总额|总保费|保费合计|合计|总计|共计|1共|总共|加起来|人民币|￥|¥)(?:是|为|要|算下来)?[：:]?$`)
+	quoteAmountEnd   = regexp.MustCompile(`^(?:$|[。，！；！？,;!?]|左右|整|了)`)
+	quoteLimitSuffix = regexp.MustCompile(`^(?:元|块)(?:的)?(?:保额|额度|限额|保障)`)
+	// A single digit after 块 is tenths of a yuan only at a clause
+	// boundary. Keep explicit 角/分, trailing digits and units separate.
+	quoteSpokenJiao   = regexp.MustCompile(`^块([0-9])(?:$|[。，！；！？,;!?])`)
 	quoteFractionTail = regexp.MustCompile(`^(?:元|块)(?:([0-9])角(?:([0-9])分)?|0?([0-9])分)`)
 )
 
@@ -88,6 +91,12 @@ func containsQuoteTotal(played, amount string) bool {
 			if tail[3] != "" {
 				cents = "0" + tail[3]
 			}
+		}
+		if tail := quoteSpokenJiao.FindStringSubmatch(after); tail != nil {
+			if cents != "" {
+				continue
+			}
+			cents = tail[1]
 		}
 		if strings.TrimRight(cents, "0") != strings.TrimRight(fraction, "0") {
 			continue
