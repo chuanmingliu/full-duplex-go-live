@@ -79,7 +79,7 @@ var bareDocument = regexp.MustCompile("^(?:电子|纸质)?" + documentName + "$"
 
 var channelLead = regexp.MustCompile(`^(假|若|要|承|投|A|a|您|你|那|可|在|打|点|看|我|这|咱|方|先|直|通|稍|如|请|报|加|进|去|手|有|也|然|到|按|收|还|让|从|现|扫|服|链|企|微|小|具|最|以|页|好|嗯|行|明|知|是|对)`)
 var dependentLead = regexp.MustCompile("^(?:那|您|你|咱们|这边|嗯)*(?:要是|如果|假如|若是|若想)")
-var bareReply = regexp.MustCompile(`^(嗯嗯?|好[的吧]?|行|对|明白了?|知道了|是的|可以)+$`)
+var bareReply = regexp.MustCompile(`^(嗯嗯?|好[的吧嘞呀啊咧啦哒]?|没问题|行|对|明白了?|知道了|是的|可以)+$`)
 var rejoined = regexp.MustCompile(`^(嗯|我|还|在的|在听|能听见|听得见)+$`)
 
 func (f *phoneReply) push(text string, final bool) string {

@@ -302,6 +302,11 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	// renderer appends business guidance to the latest caller message and
 	// would otherwise break the continuity of a corrected question.
 	job.phoneFilter.readHistory(e.history)
+	if job.directReply == "" && job.phoneFilter.purchase && turn.waitingTask == "" && turn.waitingAnswerFor == nil &&
+		turn.interruption == nil && turn.resumePoint == nil && turn.combined == nil && !turn.QuoteResult &&
+		turn.questionPrefix == "" && !e.productPageOpened && !e.wechatAdded && !e.obligations.pending() {
+		job.directReply = job.phoneFilter.procedureReply(turn.Transcript)
+	}
 	if !front && reason == "tool_result" && turn.quotePrompt != "" {
 		job.directReply = turn.quotePrompt
 	}

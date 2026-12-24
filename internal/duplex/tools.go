@@ -53,6 +53,7 @@ type toolState struct {
 	lastPricedQuote         *pricedQuote
 	quoteTaskID             string
 	quoteTaskRevision       int
+	quoteTaskSingleRevision bool // bound to quoteTaskID at submission, never inferred from the last quote
 	quoteBrief              *tools.QuoteBrief
 	// tasks are the async tool calls in flight, by task id; latest is the
 	// newest per tool, which supersedes older ones of the same tool.
@@ -953,6 +954,8 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 		if e.confirmsQuoteRevisions() {
 			ts.quoteTaskID = task.ID
 			ts.quoteTaskRevision = ts.quoteRevisionSerial
+			ts.quoteTaskSingleRevision = stagedRevision != nil && ts.confirmedRevision != previousConfirmation &&
+				stagedRevision.ID == ts.confirmedRevision && len(stagedRevision.Selection) > 0 && len(stagedRevision.Configs) == 0
 			ts.bindRevisedBreakdown(stagedRevision, task.ID, job.turn)
 		}
 	}
@@ -1181,7 +1184,7 @@ func (e *Engine) maybeDeliver() {
 		ts.lastResultComplete = false
 		e.startQuoteDelivery(task, turn)
 	}
-	if current && e.playRevisedBreakdown(turn) {
+	if current && (e.playRevisedBreakdown(turn) || e.playDelayedRevision(turn, delivery)) {
 		return
 	}
 	e.beginGeneration(turn, "task_result", false)

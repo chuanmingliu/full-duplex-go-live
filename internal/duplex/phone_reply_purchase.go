@@ -117,3 +117,21 @@ func (f *phoneReply) fallback(input string) string {
 }
 
 var documentNamePattern = regexp.MustCompile(documentName)
+
+// A standalone procedure question needs no lookup or external action. Do
+// not shortcut a quote, channel question, refusal or compound request.
+var plainCheckout = regexp.MustCompile(`^(?:那|好|请问|我说|我问的是|我想问|然后|后面|接下来|这个|这份|方案|车险|我|要|应该)*(?:怎么(?:样)?|咋|如何|怎样)(?:能|可以|才能|去|来|直接|继续|办理|完成|进行)*(?:购买|买|投保|下单)(?:这(?:个|份|款|套)?)?(?:方案|车险|保险|保单)?[啊呢呀嘛吗的哈]*$`)
+
+func (f *phoneReply) procedureReply(input string) string {
+	if !f.purchase || !plainCheckout.MatchString(NormalizePhrase(input)) {
+		return ""
+	}
+	// If the caller repeats their question after hearing the process,
+	// focus on the entry point. Leave subsequent troubleshooting open.
+	for i, reply := range checkoutHelp[:2] {
+		if !f.checkoutUsed[i] {
+			return reply
+		}
+	}
+	return ""
+}

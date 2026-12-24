@@ -12,7 +12,7 @@ import (
 var onlyConfirming = regexp.MustCompile(`^(?:嗯|那|好|对|好的|行|可以|就)*(?:没有(?:别的|其他)?(?:要)?(?:调整|改动|改的)?了?|不用(?:再)?(?:改|调整)了?|其他(?:都)?不变|确认|这样|按(?:这个|刚才的?|原来|上面|[0-9一二两三四五六七八九十百千]+万)(?:方案)?)(?:就|按(?:这个|刚才的?|[0-9一二两三四五六七八九十百千]+万)(?:方案)?|重新|再|直接|给我|帮我|算|报|一下|个|总价|报价|保费|吧|就行)*$`)
 
 // This is a description of an existing task, never a pricing trigger.
-var defaultQuoteOnly = regexp.MustCompile(`^(?:我确认一下|我再确认一下)?(?:好|那|先|请|就|帮我|给我|麻烦|你|您)*(?:按|用)(?:这个|这份)?默认方案(?:帮我|给我|先|直接)?(?:报|算|查)(?:一下|下|个)?(?:总价|保费|价格|价)(?:吧|啊)?$`)
+var defaultQuoteOnly = regexp.MustCompile(`^(?:我确认一下|我再确认一下)?(?:好|那|先|请|就|帮我|给我|麻烦|你|您)*(?:按|用)(?:这个|这份)?默认方案(?:(?:帮我|给我|先|直接)?(?:报|算|查)(?:一下|下|个)?(?:总价|保费|价格|价))?(?:吧|啊)?$`)
 
 // Most prefetched results are immediate. Give them priority, then recheck
 // the task after the timer before committing any speech. Configured scripts,

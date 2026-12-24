@@ -104,6 +104,9 @@ func (e *Engine) joinReadyQuoteWait(text string) bool {
 		return false
 	}
 	id := e.quoteWaitTask(text)
+	if id == "" {
+		id = e.repeatedTotalTask(text)
+	}
 	if id == "" || ts.tasks[id] != nil || ts.deliveries[0].task == nil || ts.deliveries[0].task.ID != id {
 		return false
 	}

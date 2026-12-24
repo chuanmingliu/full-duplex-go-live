@@ -303,6 +303,7 @@ func (o *speechObligation) advance(cp live.InterruptionContext) {
 // A natural receipt closes only the speech actually delivered by this owner.
 func (e *Engine) finishObligation(t *Turn, spoken string) {
 	if t.resumePoint == nil {
+		e.settleSpokenConfirmation(t, spoken)
 		return
 	}
 	if t.combined != nil {

@@ -165,6 +165,8 @@ func TestCheckoutNeverLeavesOnlyChannelNavigation(t *testing.T) {
 	const help = "您先打开微信，进入报价小程序核对投保信息，再按提示付款。"
 	for _, tc := range []struct{ reply, want string }{
 		{"您先打开微信，", checkoutSteps},
+		{"好嘞，您点开车险管家发的报价链接。", checkoutSteps},
+		{"没问题，我直接把链接发给您。", checkoutSteps},
 		{"您在微信里打开车险管家发的产品报价链接，进去后按页面提示核对保障和保费，再提交就行。", checkoutSteps},
 		{"您先在微信里点开车险管家发的那份报价链接，核对后付款。", checkoutSteps},
 		{"您已经收到报价链接了，点开支付。", checkoutSteps},
@@ -184,6 +186,29 @@ func TestCheckoutNeverLeavesOnlyChannelNavigation(t *testing.T) {
 		got += f.finish(question, true)
 		if got != tc.want {
 			t.Errorf("input %q: got %q want %q", tc.reply, got, tc.want)
+		}
+	}
+}
+
+func TestStandaloneProcedureOnly(t *testing.T) {
+	for _, input := range []string{"那后面，怎么购买？", "我说怎么，购买。", "这份车险如何投保？", "请问怎么买？"} {
+		f := newPhoneReply(true, input)
+		if f.procedureReply(input) != checkoutSteps {
+			t.Errorf("missed %q", input)
+		}
+		f.checkoutUsed[0] = true
+		if f.procedureReply(input) != checkoutHelp[1] {
+			t.Errorf("repeated %q", input)
+		}
+		f.checkoutUsed[1] = true
+		if f.procedureReply(input) != "" {
+			t.Errorf("looped %q", input)
+		}
+	}
+	for _, input := range []string{"先报个价，怎么买？", "我问的是微信里怎么购买？", "免赔额是什么意思，怎么购买？", "不想买。", "如何付款？", "我不是问怎么购买。"} {
+		f := newPhoneReply(true, input)
+		if f.procedureReply(input) != "" {
+			t.Errorf("replaced %q", input)
 		}
 	}
 }

@@ -16,6 +16,13 @@ var repeatPlanTotal = regexp.MustCompile(
 		`(?:三者险?|第三者责任险)?(?:保额)?([0-9]+万|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?万|十万)` +
 		`(?:的)?(?:这档|这一档|这份|方案|整单)?(?:的)?(?:总价|总保费|保费合计)(?:是|要)?(?:多少(?:钱)?|算好了吗|出来了吗)?(?:啊|呢|吧|呀)?$`)
 
+// An unqualified request to report the price refers to the current operation.
+// Require a price noun, not just "报一下" or "多少钱" after a split topic.
+var shortPriceRequest = regexp.MustCompile(
+	`^(?:嗯|好(?:的|吧)?|行|那|请|麻烦|你|您|帮我|给我|先|就|直接|我说|我问的是)*` +
+		`(?:(?:报|算|查|说)(?:一下|下|个)?(?:价|价格|总价|保费|总保费)|报价(?:一下|下)?|(?:报价|总价|总保费)(?:是多少|多少|多少钱|是多少钱|呢))` +
+		`(?:啊|吧|呀|呢|就行)?$`)
+
 var totalSeparators = strings.NewReplacer("，", "", ",", "", " ", "")
 
 // Use the immutable inputs of the current operation, never the previous
@@ -50,6 +57,11 @@ func (e *Engine) currentQuoteTask() *tools.Task {
 
 func (e *Engine) repeatedTotalTask(text string) string {
 	if !strings.Contains(text, "万") {
+		if shortPriceRequest.MatchString(NormalizePhrase(text)) {
+			if task := e.currentQuoteTask(); task != nil {
+				return task.ID
+			}
+		}
 		return ""
 	}
 	text = strings.TrimSpace(strings.TrimRight(text, "。！!？? "))
@@ -102,4 +114,16 @@ func (e *Engine) retireRepeatedTotals() {
 		kept = append(kept, o)
 	}
 	q.stack = kept
+}
+
+func (e *Engine) repeatPriceReply(turn *Turn) string {
+	id := e.repeatedTotalTask(turn.originalRequest())
+	if id == "" || (turn.waitingTask != "" && turn.waitingTask != id) {
+		return ""
+	}
+	turn.ackOnly = true // An interrupted wait must never become a second answer.
+	if e.tools.tasks[id] == nil {
+		return "报价结果到了。"
+	}
+	return "报价还在核算。"
 }

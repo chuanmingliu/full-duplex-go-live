@@ -61,8 +61,18 @@ func linePriceReply(raw []byte, input string) string {
 }
 
 func (e *Engine) directQuoteReply(turn *Turn) string {
-	if turn == nil || turn.Transcript == "" || !e.quoteConversation() {
+	if turn == nil || !e.quoteConversation() {
 		return ""
+	}
+	// A provider can call a tool before the ASR final resolves the retry.
+	// The continuation inherits its caller's request but has no transcript.
+	// Never apply this guard to the actual callback or an unfinished answer.
+	if turn.Transcript == "" {
+		if turn.continuationOrigin.turnID == "" || turn.QuoteResult || turn.Readout != "" || turn.Opening != "" ||
+			turn.resumePoint != nil || turn.combined != nil || turn.waitingAnswerFor != nil {
+			return ""
+		}
+		return e.repeatPriceReply(turn)
 	}
 	if reply := e.pendingQuoteDirection(turn); reply != "" {
 		turn.ackOnly = true
@@ -73,12 +83,8 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 	}
 	// The result callback owns the price. Even a barge-in asking for
 	// that same total must not generate another one from chat history.
-	if id := e.repeatedTotalTask(turn.Transcript); id != "" {
-		turn.ackOnly = true // interruptionSnapshot must never turn this wait into a new answer
-		if e.tools.tasks[id] == nil {
-			return "这份方案的核算结果到了。"
-		}
-		return "这份方案的总价还在核算。"
+	if reply := e.repeatPriceReply(turn); reply != "" {
+		return reply
 	}
 	if turn.interruption != nil && !turn.separateRecovery {
 		return ""

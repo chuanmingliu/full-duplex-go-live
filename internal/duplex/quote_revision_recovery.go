@@ -120,3 +120,31 @@ func (e *Engine) playRevisedBreakdown(turn *Turn) bool {
 	e.speakRemainingQuote(turn, d)
 	return true
 }
+
+// A result that yielded to a newer answer must now close its own request.
+// Use the fresh quote's remaining coverage and total, so a model cannot
+// answer the intervening question a second time in place of the callback.
+func (e *Engine) playDelayedRevision(turn *Turn, delivery taskDelivery) bool {
+	ts, task, d := e.tools, delivery.task, turn.quoteDelivery
+	if delivery.protectedCaller == "" || !ts.quoteTaskSingleRevision || ts.quoteTaskID != task.ID ||
+		ts.quoteRevision != nil || len(ts.unresolvedQuoteRequests) != 0 || task.Cancelled() ||
+		task.Request.QuotePlanVersion != e.quotePlanVersion("quote_total") {
+		return false
+	}
+	// Only startQuoteDelivery arms a recoverable single-plan total. Respect
+	// configured readouts and leave requests without usable detail to the model.
+	if d == nil || d.task != task || d.status != "pending" || d.total.owner != turn.ID ||
+		!d.total.pending || turn.Readout != "" || (d.coverageRequested && d.coverageRemaining() == 0) {
+		return false
+	}
+	var result struct {
+		Currency         string
+		Compare, Default bool
+	}
+	if json.Unmarshal(task.Result.Output, &result) != nil || result.Currency != "CNY" || result.Compare || result.Default {
+		return false
+	}
+	turn.Scripted = true
+	e.speakRemainingQuote(turn, d)
+	return true
+}

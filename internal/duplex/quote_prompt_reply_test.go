@@ -139,3 +139,27 @@ func TestQuotePromptContinuationSkipsModel(t *testing.T) {
 		t.Fatal("started pricing before caller approval")
 	}
 }
+
+func TestForegroundReadbackSettlesOnlyTheStagedLimit(t *testing.T) {
+	for _, tc := range []struct {
+		request, spoken string
+		settled         bool
+	}{
+		{"那三者险改成三百万。", "三者险调到三百万，其他保障不变，这样对吗？", true},
+		{"三者险改成三百万。", "三者险按300万，还有别的要调整吗？", true},
+		{"三者险改成三百万。", "三者险调到四百万，其他保障不变，这样对吗？", false},
+		{"三者险改成三百万。", "三者险调到三百万，", false},
+		{"三者险改成三百万。", "其他保障不变，这样对吗？", false},
+		{"三者险改成三百万，免赔额是什么意思？", "三者险调到三百万，这样对吗？", false},
+	} {
+		e := comparisonChoiceEngine()
+		stagePromptTest(t, e, "三者险改成三百万。", `{"config":{"三者险":"300万"}}`)
+		cp := &live.InterruptionContext{ItemID: "readback", Request: tc.request, Segment: "三者险按300万，"}
+		e.enqueueSpeech(live.InterruptionContext{ItemID: "other", Request: "免赔额是什么意思？"})
+		e.enqueueSpeech(*cp)
+		e.finishObligation(&Turn{ID: "follow", Transcript: "其他。", interruption: cp}, tc.spoken)
+		if (len(e.obligations.stack) == 1) != tc.settled || e.obligations.stack[0].checkpoint.ItemID != "other" || e.tools.quoteRevision == nil {
+			t.Errorf("wrong receipt for %q -> %q", tc.request, tc.spoken)
+		}
+	}
+}
