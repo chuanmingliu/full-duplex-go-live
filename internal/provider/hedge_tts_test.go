@@ -889,3 +889,54 @@ func TestPoolAsksTheOtherAccountWhenOneRefusesEvenWithNoRoom(t *testing.T) {
 		t.Fatalf("audio %v, err %v; the first account refused the segment, so the second should have said it", from, serr)
 	}
 }
+
+type restingPool struct {
+	*fakeTTS
+	paused atomic.Int32
+}
+
+func (f *restingPool) AccountResting(i int) bool { return int(f.paused.Load()) == i }
+
+func TestHedgeSkipsRefusedAccountsUntilCooldownEnds(t *testing.T) {
+	f := &restingPool{fakeTTS: &fakeTTS{name: uniq("resting"), accounts: 2}}
+	f.paused.Store(1)
+	ctx := context.Background()
+	stream, err := HedgeTTSPool(f, 2, 2, time.Second, TTSPool{AccountRPM: 10}, nil).Open(ctx, TTSOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	s := stream.(*hedgedTTSStream)
+	s.mu.Lock()
+	opened := s.spare != nil || s.opening
+	s.mu.Unlock()
+	if opened || f.opened() != 1 {
+		t.Fatal("opening optional connection during cooldown")
+	}
+	f.paused.Store(-1)
+	if err := s.Prewarm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.mu.Lock()
+		ready := s.spare != nil
+		s.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("spare missing after cooldown")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.paused.Store(0)
+	ch, err := s.Synthesize(WithUrgent(ctx), "核对方案。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, _, err := heard(t, ch)
+	if err != nil || len(from) != 3 || from[0] != 1 || f.stream(0).calls.Load() != 0 {
+		t.Fatalf("asked resting primary, from=%v error=%v", from, err)
+	}
+}

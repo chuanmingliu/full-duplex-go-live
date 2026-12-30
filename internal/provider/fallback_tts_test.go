@@ -356,3 +356,27 @@ func TestVoiceNameIsThePrimarys(t *testing.T) {
 		t.Fatal("a bare provider is its own voice")
 	}
 }
+
+func TestFallbackAccountsForTimeSpentOnTheTurn(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		primary := &fakeTTS{name: "primary", delays: [][]time.Duration{{150 * time.Millisecond}}}
+		second := secondVendor(10 * time.Millisecond)
+		s := openFallback(t, primary, second, time.Second)
+		ctx := WithFallbackBy(context.Background(), time.Now().Add(-time.Second))
+		if late {
+			ctx = WithUrgent(ctx)
+		}
+		ch, err := s.Synthesize(ctx, "说明两种保障。")
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, _, err := heard(t, ch)
+		want := 0
+		if late {
+			want = 10
+		}
+		if err != nil || len(from) != 3 || from[0] != byte(want) {
+			t.Fatalf("urgent=%v audio=%v err=%v", late, from, err)
+		}
+	}
+}

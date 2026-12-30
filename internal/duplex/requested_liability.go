@@ -57,9 +57,28 @@ func canonicalLiabilityAmount(amount string) string {
 	return strconv.Itoa(sum+digit) + "万"
 }
 
+const unambiguousLimit = `(?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万`
+
+// A bare limit is only a unique identifier for a single-coverage comparison
+// with distinct tiers from the active catalog.
+func liabilityOnlyComparison(configs []map[string]any, options []string) bool {
+	if len(configs) < 2 {
+		return false
+	}
+	seen := make(map[string]bool, len(configs))
+	for _, config := range configs {
+		tier, _ := config["三者险"].(string)
+		if len(config) != 1 || tier == "" || seen[tier] || !slices.Contains(options, tier) {
+			return false
+		}
+		seen[tier] = true
+	}
+	return true
+}
+
 // A shorthand choice is only meaningful within a comparison. Keep the
 // question punctuation: "选三百万的吧？" is not a decision.
-var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是)?|定)[，,、 ]*((?:[0-9]+|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?|十)万)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
+var comparisonChoice = regexp.MustCompile(`^(?:(?:嗯|好|好的|那|我|就|请|给我)[，,、 ]*)*(?:选(?:择)?(?:的是)?|定)[，,、 ]*(` + unambiguousLimit + `)(?:的|这档|那档|这一档|那一档|那个|这个)?(?:吧|了)?[。！! ]*$`)
 
 // A vocative may end in a question mark of its own. Only strip the
 // greeting so that questions and negations in the choice remain intact.

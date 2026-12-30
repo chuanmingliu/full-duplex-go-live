@@ -1402,13 +1402,19 @@ func (p *speechPipe) confirmed() bool {
 // there once said: everything a pipe of fixed phrases says, and of an ordinary
 // answer the segments short enough to be said again — its opening clauses.
 func (p *speechPipe) remembers(text string) bool {
-	if p.readout || (p.turn != nil && p.turn.Scripted && p.turn.QuoteResult) {
+	if p.readout || (p.turn != nil && (p.turn.resumedReadout || (p.turn.Scripted && p.turn.QuoteResult))) {
 		return false // authoritative quote audio stays within this call
 	}
 	if p.cacheable {
 		return true
 	}
 	d := p.e.opts.Cfg.Duplex
+	// A confirmed tool receipt may exceed the ordinary learning limit.
+	// Restrict this exception to the two fixed, prewarmed scripts.
+	if d.PhraseCache && p.turn != nil && p.turn.quotePrompt == text &&
+		(text == comparisonReceipt || text == multipleEditReceipt) {
+		return true
+	}
 	return d.PhraseCache && d.PhraseCacheLearnChars > 0 && len([]rune(text)) <= d.PhraseCacheLearnChars
 }
 
@@ -1424,7 +1430,33 @@ func (p *speechPipe) current() bool {
 // normal sentence segmenter has combined them with a following example.
 // Fixed readouts and grouped continuations manage their own boundaries.
 func (p *speechPipe) speak(text string) bool {
+	if end := p.priceBoundary(text); end > 0 {
+		if !p.speakOne(text[:end]) {
+			return false
+		}
+		if p.soft.Load() {
+			return true
+		}
+		return p.speakOne(text[end:])
+	}
 	if p.e.opts.Cfg.Duplex.InterruptionRecovery && p.turn.combined == nil && !p.readout && !p.turn.QuoteResult {
+		// Preserve clause receipts when the normal segmenter joins a long
+		// retry. Never infer which word of the in-flight clause was heard.
+		if p.turn.resumePoint != nil {
+			for {
+				first, tail := recoverySplit(text)
+				if tail == "" {
+					break
+				}
+				if !p.speakOne(first) {
+					return false
+				}
+				if p.soft.Load() {
+					return true
+				}
+				text = tail
+			}
+		}
 		if pair := simpleSpokenComparison(p.turn.originalRequest()); pair != nil {
 			start := 0
 			for _, end := range pair.boundaries(text) {
@@ -1535,6 +1567,12 @@ func (p *speechPipe) speakOne(text string) bool {
 	if first {
 		p.begun = true
 		synthCtx = provider.WithUrgent(segCtx)
+		// Allow 650ms for fallback synthesis and the first audible frame.
+		// Spend only the remaining headroom on waiting for the primary.
+		// Speculation without a confirmed endpoint keeps the normal delay.
+		if end := p.turn.synthesisOrigin(); !end.IsZero() && !IsBackchannel(p.turn.ID) {
+			synthCtx = provider.WithFallbackBy(synthCtx, end.Add(550*time.Millisecond))
+		}
 	}
 	chunks, err := stream.Synthesize(synthCtx, textForSynthesis(text))
 	if err != nil {
@@ -1940,8 +1978,16 @@ func (e *Engine) assistantHasFloor() bool {
 	if e.player.Active() || e.backendPending.Load() > 0 {
 		return true
 	}
-	pipe := e.speech.Load()
-	return pipe != nil && pipe.alive()
+	if pipe := e.speech.Load(); pipe != nil && pipe.alive() {
+		return true
+	}
+	// Check after observing an idle pipe. The backend publishes pending
+	// calls before closing it, while only the engine loop registers them.
+	if e.tracker != nil {
+		t := e.tracker.Current()
+		return t != nil && t.dispatchPending.Load() && !t.Dead()
+	}
+	return false
 }
 
 // floorHold is the state of a deferred interruption: the caller has started

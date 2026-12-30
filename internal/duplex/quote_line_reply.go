@@ -91,6 +91,16 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 		}
 		return e.repeatPriceReply(turn)
 	}
+	if reply := e.splitLimitReply(turn); reply != "" {
+		return reply
+	}
+	if reply := e.quotedLimitReply(turn.Transcript); reply != "" {
+		return reply
+	}
+	if reply := e.interruptedReadout(turn); reply != "" {
+		turn.resumedReadout = true
+		return reply
+	}
 	if e.waitingDuringQuote(turn) {
 		turn.ackOnly = true
 		return "好。"
@@ -134,6 +144,9 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 	memory, version := e.memorySnapshot()
 	if t.Request.MemoryVersion != version && !quoteResultMatchesMemory(t, memory) {
 		return ""
+	}
+	if reply := e.comparedTierTotalReply(turn); reply != "" {
+		return reply
 	}
 	return linePriceReply(t.Result.Output, turn.Transcript)
 }

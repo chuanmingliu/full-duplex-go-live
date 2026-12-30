@@ -74,6 +74,7 @@ func (e *Engine) startQuoteDelivery(task *tools.Task, turn *Turn) {
 		// on ownership, then let a natural completion or verified amount retire it.
 		if amount := recoverableQuoteTotal(task); amount != "" {
 			delivery.total = quoteTotalPlayback{amount: amount, owner: turn.ID, pending: true}
+			turn.quoteReceiptAmount = amount
 			e.prepareQuoteCoverage(delivery, turn)
 		}
 	}
@@ -132,6 +133,11 @@ func (e *Engine) currentQuoteDelivery() *quoteDelivery {
 }
 
 func (e *Engine) quoteRecoveryPrompt(turn *Turn) string {
+	// During repricing the prior delivery may still be in history. Never
+	// attach its sections or playback receipts to the new question.
+	if id := e.pendingQuoteID(); id != "" && e.tools.quoteDelivery != nil && e.tools.quoteDelivery.task != nil && e.tools.quoteDelivery.task.ID != id {
+		return e.quoteRevisionRecoveryNote(turn)
+	}
 	d := e.currentQuoteDelivery()
 	if d == nil {
 		return ""

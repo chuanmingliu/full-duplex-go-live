@@ -13,8 +13,9 @@ import (
 // Each point is a complete, independently playable part of the actual
 // interrupted callback. A price receipt alone cannot retire any of them.
 type coveragePoint struct {
-	text    string
-	heardBy string
+	text         string
+	heardBy      string
+	selectionKey string // exact standalone limit or counted group, independent of the adjacent selection
 	// Keep the original until a follow-up has finished playing. A late cut
 	// can replace its provisional receipt with a shorter completed prefix.
 	partialBy string
@@ -88,7 +89,11 @@ func (d *quoteDelivery) noteCoveragePlayed(id, text string, truncated bool) bool
 			point.remainder, point.partialBy = "", ""
 			changed = true
 		}
-		if strings.Contains(played, quotePlaybackText(point.resumeText())) {
+		matched := strings.Contains(played, quotePlaybackText(point.resumeText()))
+		if point.selectionKey != "" {
+			matched = selectionPlayed(point.selectionKey, text)
+		}
+		if matched {
 			point.heardBy = id
 			changed = true
 			continue
@@ -157,7 +162,7 @@ func interruptedCoverage(d *quoteDelivery, turn *Turn) []coveragePoint {
 				continue
 			}
 		}
-		points = append(points, coveragePoint{text: clause + "。"})
+		points = append(points, coverageReplayPoints(clause)...)
 	}
 	// The stream can end in the middle of another point. Fill only the
 	// missing selections, never a second copy of the whole plan.
@@ -165,6 +170,58 @@ func interruptedCoverage(d *quoteDelivery, turn *Turn) []coveragePoint {
 		points = append(points, coverageSummary(lines, mentioned)...)
 	}
 	return points
+}
+
+// Free-form callbacks often pack several complete premiums into one
+// sentence. Give each item its own playback span, preserving a limit and
+// its charge together. A cut in one span then replays only that item onward.
+var coverageChargeEnd = regexp.MustCompile(`[0-9零一二两三四五六七八九十百千万]+(?:元|块)(?:[0-9零一二两三四五六七八九]角)?(?:[0-9零一二两三四五六七八九]分)?$`)
+
+// A named limit and a counted group can be delivered on different turns.
+// Only split complete selections. Never shorten an explanation or separate
+// a premium from its limit.
+var countedCoverage = regexp.MustCompile(`^(?:再?加上)?([0-9一二两三四五六七八九十百]+[项类][\p{Han}]{2,18}?)(?:都按|按|都)?(共享保额|[0-9一二两三四五六七八九十百千]+万)(?:算好了)?$`)
+
+func countedSelection(text string) string {
+	if m := countedCoverage.FindStringSubmatch(text); m != nil {
+		return m[1] + m[2]
+	}
+	return ""
+}
+
+func selectionPlayed(key, text string) bool {
+	if uncertainList.MatchString(text) {
+		return false
+	}
+	for _, clause := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("，,。；;", r) }) {
+		clause = strings.TrimSpace(clause)
+		if clause == key || countedSelection(clause) == key {
+			return true
+		}
+	}
+	return false
+}
+
+func coverageReplayPoints(clause string) []coveragePoint {
+	if limit, group, ok := strings.Cut(clause, "，"); ok && strings.HasSuffix(limit, "万") &&
+		listSelection.MatchString(limit) && !uncertainList.MatchString(clause) {
+		if key := countedSelection(group); key != "" {
+			return []coveragePoint{{text: limit + "，", selectionKey: limit}, {text: group + "。", selectionKey: key}}
+		}
+	}
+	var points []coveragePoint
+	start := 0
+	for i, r := range clause {
+		if r != '，' {
+			continue
+		}
+		end := i + len("，")
+		if coverageChargeEnd.MatchString(strings.TrimSpace(clause[start:i])) {
+			points = append(points, coveragePoint{text: clause[start:end]})
+			start = end
+		}
+	}
+	return append(points, coveragePoint{text: strings.TrimSpace(clause[start:]) + "。"})
 }
 
 func quotedLines(d *quoteDelivery) []rememberedQuoteLine {

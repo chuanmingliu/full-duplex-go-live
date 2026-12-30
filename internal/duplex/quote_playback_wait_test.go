@@ -90,6 +90,11 @@ func (f *waitPlaybackFixture) Stream(context.Context, provider.LLMRequest) (<-ch
 // Cut the live callback while its coverage is playing, before its total.
 // Only the deterministic remaining clauses may supply that price.
 func TestQuoteWaitPacedPlayback(t *testing.T) {
+	testQuotePlaybackRequest(t, "我等您。", false)
+}
+
+func testQuotePlaybackRequest(t *testing.T, request string, inline bool) {
+	t.Helper()
 	opts := quoteConfig()
 	cfg := &opts.Cfg.Duplex
 	cfg.QuoteInterruptionRecovery = true
@@ -115,14 +120,19 @@ func TestQuoteWaitPacedPlayback(t *testing.T) {
 	hear("三者险保")
 	e.post(func() { e.interrupt() })
 	probeBarrier(e)
-	submit("我等您。")
+	submit(request)
 	hear("第三方造成的损失")
 	hear("11088.2元")
 	waitFor(t, "completed callback", 3*time.Second, func() bool {
 		done := make(chan bool, 1)
 		e.post(func() {
 			d := e.tools.quoteDelivery
-			done <- d != nil && d.status == "complete" && d.coverageRemaining() == 0 && !d.total.pending && d.total.heardBy == d.total.owner && d.total.owner != d.initialTurn
+			complete := d != nil && d.status == "complete" && d.coverageRemaining() == 0 && !d.total.pending
+			if inline {
+				done <- complete && d.total.heardBy != "" && d.total.heardBy != d.initialTurn && d.total.owner == d.initialTurn
+			} else {
+				done <- complete && d.total.heardBy == d.total.owner && d.total.owner != d.initialTurn
+			}
 		})
 		return <-done
 	})

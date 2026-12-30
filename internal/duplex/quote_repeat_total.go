@@ -13,7 +13,7 @@ import (
 // additional coverage or independent question still gets its own turn.
 var repeatPlanTotal = regexp.MustCompile(
 	`^(?:嗯|好|那|请|麻烦|你|您|帮我|给我|我想问|我问的是|我说|先|再|就|直接|按|算|报|查|说|看看|一下|下|个)*` +
-		`(?:三者险?|第三者责任险)?(?:保额)?([0-9]+万|[一二两三四五六七八九](?:千|百(?:[一二三四五六七八九]十)?|十)?万|十万)` +
+		`(?:三者险?|第三者责任险)?(?:保额)?(` + unambiguousLimit + `)` +
 		`(?:的)?(?:这档|这一档|这份|方案|整单)?(?:的)?(?:总价|总保费|保费合计)(?:是|要)?(?:多少(?:钱)?|算好了吗|出来了吗)?(?:啊|呢|吧|呀)?$`)
 
 // An unqualified request to report the price refers to the current operation.
@@ -55,14 +55,49 @@ func (e *Engine) currentQuoteTask() *tools.Task {
 	return task
 }
 
+// A named plan is more specific than "what's the total?". An empty
+// dispatch can inherit edits from memory. A comparison is not a revision
+// to one plan. Only join the exact scope of the in-flight request.
+var afterChangeTotal = regexp.MustCompile(`^(?:那)?(?:改完|改好|改了以后|调整后)(?:的)?(?:总价|总保费)(?:是)?多少(?:钱)?(?:呀|呢|啊)?$`)
+
+func (e *Engine) pendingPlanTotal(text string) string {
+	saved := strings.Contains(text, "默认方案") && initialPriceRequest.MatchString(text)
+	if !saved && !afterChangeTotal.MatchString(text) {
+		return ""
+	}
+	task := e.currentQuoteTask()
+	if task == nil {
+		return ""
+	}
+	req := task.Request
+	var args map[string]json.RawMessage
+	if json.Unmarshal(req.Arguments, &args) != nil || args == nil {
+		return ""
+	}
+	if saved {
+		var memory struct{ Quote map[string]any }
+		if len(args) != 0 || e.hasQuotedSelection() || req.QuoteBaseDefault ||
+			(len(req.Memory) != 0 && (json.Unmarshal(req.Memory, &memory) != nil || len(memory.Quote) != 0)) {
+			return ""
+		}
+	} else {
+		var delta map[string]any
+		if len(args) != 1 || json.Unmarshal(args["config"], &delta) != nil || len(delta) == 0 {
+			return ""
+		}
+	}
+	return task.ID
+}
+
 func (e *Engine) repeatedTotalTask(text string) string {
 	if !strings.Contains(text, "万") {
-		if shortPriceRequest.MatchString(NormalizePhrase(text)) {
+		normalized := NormalizePhrase(text)
+		if shortPriceRequest.MatchString(normalized) {
 			if task := e.currentQuoteTask(); task != nil {
 				return task.ID
 			}
 		}
-		return ""
+		return e.pendingPlanTotal(normalized)
 	}
 	text = strings.TrimSpace(strings.TrimRight(text, "。！!？? "))
 	match := repeatPlanTotal.FindStringSubmatch(totalSeparators.Replace(text))

@@ -15,11 +15,17 @@ import (
 // immutable checkpoint. A cut during a retry advances the same obligation.
 type speechObligation struct {
 	checkpoint live.InterruptionContext
-	owner      *Turn
-	idleSince  time.Time
-	failures   int
-	remainder  string // guarded second clause of a partially heard point
-	compact    bool   // still part of a previously interrupted combined reply
+	// A later edit can answer an interrupted prompt. Adjacency in the
+	// queue alone does not prove the caller answered this particular turn.
+	interruptedBy         string
+	interruptedByRevision int
+	owner                 *Turn
+	idleSince             time.Time
+	failures              int
+	stalls                int       // consecutive interrupted retries with no new played clause
+	comparison            [2]string // approved clauses indexed by the subjects in the original question
+	remainder             string    // guarded second clause of a partially heard point
+	compact               bool      // still part of a previously interrupted combined reply
 }
 
 type obligationQueue struct {
@@ -32,6 +38,15 @@ const maxObligations = 8
 // request in one utterance. Keep explanatory intent separate from the
 // operation even if the caller cuts in before the model's first token.
 var explanationCue = regexp.MustCompile(`(?i)(?:什么是|是什么|什么意思|为什么|怎么理解|怎么回事|讲讲|解释|说说|区别|指什么|指谁|如何|\b(?:what|why|how|explain|describe|compare|tell me about)\b)`)
+
+// Recognizers often close a direct instruction or question with a full
+// stop. These ask for information, not execution of a pending operation.
+var verbalInstruction = regexp.MustCompile(`(?i)^(?:请|麻烦|你|您|帮我|给我|再|先)*(?:列出|列举|翻译|概括|总结|描述|举例|介绍|说明|对比一下|复述)|^(?:please )?(?:list|translate|summarize|define|describe|show me)\b`)
+var unpunctuatedQuestion = regexp.MustCompile(`(?:怎么|为何|何时|哪里|哪种|谁在|会不会|能不能|可不可以|多久|多少)[\p{Han}]{1,8}[。.!！]?$`)
+
+func unansweredInstruction(text string) bool {
+	return explanationCue.MatchString(text) || verbalInstruction.MatchString(strings.TrimSpace(text))
+}
 
 func unansweredRequest(text string) bool {
 	return completeQuestion.MatchString(text) || explanationCue.MatchString(text)
@@ -90,7 +105,15 @@ var shortPolarQuestion = regexp.MustCompile(`(?:吗|够不够|行不行|对不�
 var alternativeTail = regexp.MustCompile(`^还是(?:[\p{Han}]{1,3}的|包含|包括|不含|不包括|没有|不用|不能|不行|不够|不可以)?(?:呢|啊|呀)?$`)
 var topicFragment = regexp.MustCompile(`^(?:就是|比如|比如说|我是说|我说的是)[\p{Han}]{1,8}$`)
 var topicOnly = regexp.MustCompile(`^(?:那|这个|那个)?[\p{Han}]{1,8}呢$`)
-var barePredicate = regexp.MustCompile(`^(?:也算|也?(?:能|可以|要|需要|算|能不能|可不可以)[\p{Han}]{0,3}吗)$`)
+var barePredicate = regexp.MustCompile(`^(?:也算|也?(?:(?:能|可以|要|需要|算)[\p{Han}]{0,3}吗|(?:能不能|可不可以|要不要)[\p{Han}]{1,3}吗?))$`)
+var topicArea = regexp.MustCompile(`^[\p{Han}]{1,8}这块儿?$`)
+var detachedMeasure = regexp.MustCompile(`^[\p{Han}]{1,2}(?:额|度|量|率)$`)
+
+// A caller can pause after an incomplete calculation command, then
+// specify how to hear its result. A named item or edit stays independent.
+var calculationLead = regexp.MustCompile(`^(?:(?:请)?[你您]?|帮我)先算(?:一下)?$`)
+var calculationTail = regexp.MustCompile(`^算(?:好|完)了?(?:再|就)?(?:报(?:给)?我|告诉我|跟我说)(?:一下)?(?:总价|价格|合计|总保费|总额)(?:吧|啊|就行)?$`)
+
 var topicPredicate = regexp.MustCompile(`^(?:一般|通常|该|要|应该)?(?:怎么|如何)[\p{Han}]{1,3}(?:呢|啊|呀)?$`)
 
 // A hypothetical situation is often transcribed as a statement before
@@ -104,6 +127,7 @@ var situationTail = regexp.MustCompile(`^(?:(?:一般|通常|该|要|应该)?(?:
 // followed by "没有其他变化". The next demonstrative refers to that
 // situation. Keep each piece for a later cut, but answer it only once.
 var qualifyingDetail = regexp.MustCompile(`^没(?:有)?(?:别的|其他|其它)[\p{Han}]{1,6}$`)
+var negativeKind = regexp.MustCompile(`^没(?:有)?[\p{Han}]{1,5}(?:那种|这种)$`)
 var refersToSituation = regexp.MustCompile(`^(?:那|就)?(?:这种|这类|这样的|这样)[\p{Han}]{1,6}$`)
 
 func completesSituation(request, tail string) bool {
@@ -114,7 +138,15 @@ func completesSituation(request, tail string) bool {
 	if len([]rune(premise)) > 28 {
 		return false
 	}
+	// The recognizer may pause in the middle of the subject. Only the
+	// final separator before the qualifier matters.
 	first, last, joined := strings.Cut(strings.TrimRight(request, "。 "), "，")
+	// The qualifier can be cut again before its predicate arrives.
+	if i := strings.LastIndexAny(request, "，,"); i >= 0 && negativeKind.MatchString(NormalizePhrase(request[i:])) {
+		base := NormalizePhrase(request[:i])
+		return strings.HasSuffix(base, "了") && !separateIntent.MatchString(premise) &&
+			!conditionRedirect.MatchString(premise) && barePredicate.MatchString(tail)
+	}
 	if joined && qualifyingDetail.MatchString(NormalizePhrase(last)) {
 		premise = NormalizePhrase(first)
 	}
@@ -124,6 +156,12 @@ func completesSituation(request, tail string) bool {
 	if separateIntent.MatchString(premise) {
 		return false
 	}
+	if negativeKind.MatchString(premise) {
+		return barePredicate.MatchString(tail)
+	}
+	if strings.HasSuffix(premise, "了") && negativeKind.MatchString(tail) && !separateIntent.MatchString(tail) {
+		return true
+	}
 	if strings.HasSuffix(premise, "了") && (qualifyingDetail.MatchString(tail) || refersToSituation.MatchString(tail)) {
 		return true
 	}
@@ -131,9 +169,47 @@ func completesSituation(request, tail string) bool {
 		!strings.Contains(tail, "还是") && !strings.HasPrefix(tail, "另外") && !strings.HasPrefix(tail, "还有")
 }
 
-func splitQuestionTail(cp *live.InterruptionContext, current string) bool {
-	if cp == nil || cp.Completed != "" || explanationCue.MatchString(cp.Request) {
+// Preserve punctuation here: joining a multi-clause request after normalizing
+// away its separators can silently retire a separate question.
+var bareCondition = regexp.MustCompile(`^那?(?:如果|要是|假如)[\p{Han}]{2,10}$`)
+var shortConsequence = regexp.MustCompile(`^(?:[\p{Han}]{1,6}[，,]?)?会不会[\p{Han}]{1,4}[啊呀呢]?[？?。.]?$`)
+var conditionRedirect = regexp.MustCompile(`对了|换个|改问|插一句|算了|还是|帮忙|说下|看看|什么|多久|是不是|有没有|能不能|要不要`)
+var startsSeparateQuestion = regexp.MustCompile(`题外话|顺带|顺便|换个|改问|对了|插一句|再问|另外|请问|还有|以及`)
+var shortSubject = regexp.MustCompile(`^[\p{Han}]{1,3}$`)
+
+// A caller may pause after a time clause. Only fold a single short
+// duration question. The optional comma separates the timing topic,
+// never a second request.
+var timePremise = regexp.MustCompile(`^[\p{Han}]{2,9}(?:之后|以后)$`)
+var durationTail = regexp.MustCompile(`^(?:[\p{Han}]{1,4}[，,]?)?(?:大概|一般|通常)?(?:要|还要)?多久(?:能|才|才能|会)?[\p{Han}]{0,4}[啊呀呢]?[？?。.]?$`)
+
+// Ignore pause punctuation only at the boundary between ASR finals.
+// Internal punctuation can distinguish two requests, even when a
+// recognizer inserted spaces after its commas.
+func asrFragment(s string) string {
+	return strings.TrimRight(strings.Join(strings.Fields(s), ""), "，,。.…")
+}
+
+func splitQuestionTail(cp *live.InterruptionContext, transcript string) bool {
+	if cp == nil || cp.Completed != "" || unansweredInstruction(cp.Request) {
 		return false
+	}
+	premise := asrFragment(cp.Request)
+	tail := strings.Join(strings.Fields(transcript), "")
+	current := NormalizePhrase(transcript)
+	if startsSeparateQuestion.MatchString(current) || strings.ContainsAny(strings.TrimRight(tail, "。！？.?!"), "。！？.?!；;") {
+		return false
+	}
+	if timePremise.MatchString(premise) && durationTail.MatchString(tail) {
+		return !unansweredRequest(cp.Request) && !explanationCue.MatchString(transcript) &&
+			!separateIntent.MatchString(premise+tail) && !conditionRedirect.MatchString(premise) &&
+			!conditionRedirect.MatchString(strings.Replace(tail, "多久", "", 1))
+	}
+	if shortConsequence.MatchString(tail) {
+		both := premise + tail
+		return bareCondition.MatchString(premise) && !unansweredRequest(cp.Request) &&
+			!explanationCue.MatchString(tail) && !separateIntent.MatchString(both) &&
+			!conditionRedirect.MatchString(both) && strings.Count(both, "会不会") == 1
 	}
 	// A short topic alone ("那杯盖呢") may have a detached predicate.
 	// Exclude commands and previously complete questions.
@@ -143,10 +219,22 @@ func splitQuestionTail(cp *live.InterruptionContext, current string) bool {
 			(strings.HasSuffix(topic, "了") && len([]rune(topic)) <= 16 && !unansweredRequest(cp.Request) && !separateIntent.MatchString(topic))) {
 		return true
 	}
+	if calculationLead.MatchString(premise) && calculationTail.MatchString(current) {
+		return true
+	}
 	if completesSituation(cp.Request, current) {
 		return true
 	}
-	first := strings.TrimRight(cp.Request, "。！？.?! ")
+	first := strings.TrimRight(premise, "！？?!")
+	// ASR can insert a comma after a discourse marker, even if the only
+	// question is the measurement in the next final. Keep internal breaks
+	// in the subject and measurement intact to protect separate requests.
+	if detachedMeasure.MatchString(current) {
+		topic := strings.TrimPrefix(strings.TrimPrefix(first, "那，"), "那,")
+		if topicArea.MatchString(topic) && !strings.ContainsAny(tail, "，,、") {
+			return !unansweredRequest(cp.Request) && !separateIntent.MatchString(first+current)
+		}
+	}
 	if strings.ContainsAny(first, "，。！？；、,.!?;") || len([]rune(first)) > 18 {
 		return false
 	}
@@ -154,6 +242,25 @@ func splitQuestionTail(cp *live.InterruptionContext, current string) bool {
 		return shortPolarQuestion.MatchString(first)
 	}
 	return topicFragment.MatchString(first) && !unansweredRequest(cp.Request) && topicPredicate.MatchString(current)
+}
+
+// A third ASR final can supply the predicate after a condition and a
+// single detached subject. Require the actual pending premise and a valid
+// combined question before removing either checkpoint.
+func (q *obligationQueue) splitSubject(cp *live.InterruptionContext, tail string) string {
+	if len(q.stack) == 0 || cp.Completed != "" || !strings.HasPrefix(strings.TrimSpace(tail), "会不会") {
+		return ""
+	}
+	subject := asrFragment(cp.Request)
+	if !shortSubject.MatchString(subject) || neutralFiller.MatchString(subject) || unansweredRequest(cp.Request) {
+		return ""
+	}
+	prior := q.stack[len(q.stack)-1]
+	if prior.owner != nil || prior.stalls > 0 || prior.failures > 0 || !splitQuestionTail(&prior.checkpoint, subject+tail) {
+		return ""
+	}
+	q.stack = q.stack[:len(q.stack)-1]
+	return asrFragment(prior.checkpoint.Request) + "，" + subject + "，"
 }
 
 // A running retry already has an owner. Its playback checkpoint must
@@ -181,10 +288,32 @@ func needsSeparateAnswer(cp *live.InterruptionContext, current string) bool {
 	return cp.Completed != "" || len([]rune(prev)) > 12 || !predicateTail.MatchString(current)
 }
 
+// Negative instructions about pace, language or manner do not cancel
+// the underlying answer. Match the stop command as a clause, not a prefix.
+const controlLead = `(?:好的?|好了|行|嗯|那|请|你|您|先|刚才的?|前面的?|之前的?)*`
+
+var stopSpeaking = regexp.MustCompile(`^` + controlLead + `(?:不用|别|不要)再?(?:继续)?(?:说|讲|解释|继续|回答|介绍)(?:下去|这个|这些|那个|那些|前面的?|刚才的?|之前的?|话题|内容|了|啦|吧|啊)*$`)
+var leadOnly = regexp.MustCompile(`^` + controlLead + `$`)
+
+func cancelsOutstanding(transcript string) bool {
+	if cancelResume.MatchString(NormalizePhrase(transcript)) {
+		return true
+	}
+	for _, clause := range strings.FieldsFunc(transcript, func(r rune) bool {
+		return strings.ContainsRune("，,。！？；;!?", r)
+	}) {
+		text := NormalizePhrase(clause)
+		if !leadOnly.MatchString(text) {
+			return stopSpeaking.MatchString(text)
+		}
+	}
+	return false
+}
+
 // These are explicit redirects, not a timeout or a guess based on the
 // number of interruptions. A request to wait does not abandon the queue.
-var cancelResume = regexp.MustCompile(`(?i)^(?:好|好了|行|嗯|那|请|你|您|先|刚才的?|前面的?|之前的?)*(?:` +
-	`(?:不用|别|不要)再?(?:说|讲|解释|继续|回答|介绍)|换个话题|打住|只(?:想知道|说|回答|听)|` +
+var cancelResume = regexp.MustCompile(`(?i)^` + controlLead + `(?:` +
+	`换个话题|打住|只(?:想知道|说|回答|听)|` +
 	`nevermind|forget(?:it|that|the)|stop(?:talking|explaining)?$|changethesubject|justanswer|onlyanswer)`)
 
 func (e *Engine) managesObligations() bool {
@@ -204,11 +333,19 @@ func (q *obligationQueue) holdShortPrefix(continuation bool, partial string, qui
 
 func (q *obligationQueue) next() *speechObligation {
 	for i := len(q.stack) - 1; i >= 0; i-- {
-		if q.stack[i].failures < 2 {
+		if q.stack[i].failures < 2 && q.stack[i].stalls < 2 {
 			return q.stack[i]
 		}
 	}
 	return nil
+}
+
+// ASR may insert a comma between words on only one of two repetitions.
+// Keep decimal points and numeric separators significant.
+var speechPause = regexp.MustCompile(`([\p{Han}])[，,]\s*`)
+
+func repeatedQuestionKey(s string) string {
+	return speechPause.ReplaceAllString(strings.TrimRight(s, "。！？.?! "), "$1")
 }
 
 // A tentative ASR hypothesis cannot cancel, consume or enqueue work.
@@ -221,7 +358,7 @@ func (e *Engine) acceptObligations(t *Turn) {
 		return
 	}
 	current := NormalizePhrase(t.Transcript)
-	if cancelResume.MatchString(current) {
+	if cancelsOutstanding(t.Transcript) {
 		q.stack = nil
 		e.quoteFollowup = nil
 		e.waitingAnswer = nil
@@ -236,25 +373,44 @@ func (e *Engine) acceptObligations(t *Turn) {
 		e.waitingAnswer = nil
 	}
 	if cp := t.interruption; e.ownsObligation(cp) {
-		if splitQuestionTail(cp, current) && !q.ownsRetry(cp) {
-			// Foreground history already contains both halves. Remember the
-			// prefix only for a later cut, without rewriting the transcript.
-			t.questionPrefix = strings.TrimRight(cp.Request, "。！？.?! ") + "，"
-		} else if needsSeparateAnswer(cp, current) {
+		retry := q.ownsRetry(cp)
+		if !retry {
+			t.questionPrefix = q.splitSubject(cp, t.Transcript)
+			if t.questionPrefix == "" && splitQuestionTail(cp, t.Transcript) {
+				// Foreground history already contains both halves. Remember the
+				// prefix only for a later cut, without rewriting the transcript.
+				t.questionPrefix = strings.TrimRight(asrFragment(cp.Request), "！？?!") + "，"
+			}
+		}
+		if t.questionPrefix == "" && (retry || needsSeparateAnswer(cp, current)) {
 			e.enqueueSpeech(*cp)
+			if o := q.next(); !retry && o != nil && o.checkpoint == *cp {
+				o.interruptedBy, o.interruptedByRevision = t.ID, t.Revision
+			}
 		}
 	}
 	// A repeated question replaces the pending version. The current
 	// response will answer it, and another cut will capture its new boundary.
+	key := repeatedQuestionKey(t.questionPrefix + t.Transcript)
+	resume := asksToResume(current)
 	kept := q.stack[:0]
 	for _, o := range q.stack {
-		if strings.TrimRight(o.checkpoint.Request, "。！？.?! ") == strings.TrimRight(t.Transcript, "。！？.?! ") {
+		if repeatedQuestionKey(o.checkpoint.Request) == key {
 			continue
 		}
 		o.failures = 0
+		if resume {
+			o.stalls = 0
+		}
 		kept = append(kept, o)
 	}
 	q.stack = kept
+}
+
+var continueSpeech = regexp.MustCompile(`^(?:(?:好|好的|嗯|那|请|你|您|麻烦|刚才的?|接着|慢点|慢一点)*(?:继续|接着)(?:说|讲|回答|解释|说下去|讲下去)?(?:吧|啊|呀)?|(?:please)?(?:continue|goon|resume|keepgoing))$`)
+
+func asksToResume(current string) bool {
+	return continueSpeech.MatchString(current)
 }
 
 func (e *Engine) enqueueSpeech(cp live.InterruptionContext) {
@@ -293,16 +449,86 @@ func (e *Engine) enqueueSpeech(cp live.InterruptionContext) {
 
 func (o *speechObligation) advance(cp live.InterruptionContext) {
 	if cp.Segment != "" || cp.Draft != "" || cp.Completed != "" {
-		cp.Completed = excerpt(o.checkpoint.Completed+cp.Completed, 320, true)
+		// Count interrupted speech, not an interruption during inference.
+		// A caller can keep asking new questions between two identical cuts.
+		heard := o.checkpoint.Completed
+		novel := stripPlayedClauses(heard, cp.Completed)
+		if strings.TrimSpace(novel) != "" {
+			o.stalls = 0
+		} else if cp.Segment != "" || cp.Completed != "" {
+			o.stalls++
+		}
+		cp.Completed = excerpt(heard+novel, 320, true)
 		o.checkpoint = cp
 	}
 	o.owner = nil
 	o.idleSince = time.Time{}
 }
 
+// The newest answer can itself finish earlier questions (for example,
+// after a request to continue more slowly). Only retire an entire, closed
+// sentence from actual foreground playback. Never use a partial text match,
+// a truncated receipt, an older owner's receipt, or a waiting status.
+func (q *obligationQueue) settleForeground(spoken string) {
+	kept := q.stack[:0]
+	for _, o := range q.stack {
+		cp := o.checkpoint
+		answer := strings.TrimSpace(cp.Segment + cp.Draft)
+		// A restated question may cause the whole explanation to play
+		// again, starting before the cut. Accept an exact complete replay
+		// even when its remaining clause is short or follows a comma.
+		if cp.Completed != "" && answer != "" && strings.TrimSpace(spoken) == strings.TrimSpace(cp.Completed+answer) {
+			answer = strings.TrimSpace(spoken)
+		}
+		if o.owner == nil && o.comparison == [2]string{} && len([]rune(answer)) >= 6 &&
+			strings.HasSuffix(answer, "。") && !progressClause.MatchString(answer) &&
+			!holdingReply.MatchString(NormalizePhrase(answer)) {
+			before, _, found := strings.Cut(spoken, answer)
+			before = strings.TrimSpace(before)
+			if found && (before == "" || strings.HasSuffix(before, "。") || strings.HasSuffix(before, "；")) {
+				continue
+			}
+		}
+		kept = append(kept, o)
+	}
+	q.stack = kept
+}
+
+// A plan edit and "then reprice it" can arrive as separate caller turns.
+// The validated stage owns the edit and any selection prompt it answered.
+// Never retire an unfinished explanation, consent or the revision itself.
+func (e *Engine) retireCoveredEdit(p *pendingResponse) {
+	if len(e.obligations.stack) == 0 || !p.server || p.turn == nil || !p.turn.Committed() ||
+		!e.tracker.IsCurrent(p.turn) || p.turn.interruption == nil || !e.confirmsQuoteRevisions() ||
+		len(p.calls) != 1 || p.calls[0].Name != "quote_total" {
+		return
+	}
+	rev := e.tools.quoteRevision
+	if rev == nil || p.outputs[p.calls[0].ID] != revisionReply("awaiting_confirmation", quoteRevisionSaved, rev) ||
+		e.stagedSplitReadback(p.turn, rev) == "" {
+		return
+	}
+	cp := p.turn.interruption
+	q := &e.obligations
+	for i, o := range q.stack {
+		if o.owner == nil && o.checkpoint == *cp {
+			first := i
+			if i > 0 && i == len(q.stack)-1 && coveredRiderSelection(q.stack[i-1], cp, rev) {
+				first--
+			}
+			q.stack = append(q.stack[:first], q.stack[i+1:]...)
+			e.log.Info("turn: interrupted instruction covered by staged revision", "turn", p.turn.ID, "source", cp.ItemID)
+			return
+		}
+	}
+}
+
 // A natural receipt closes only the speech actually delivered by this owner.
 func (e *Engine) finishObligation(t *Turn, spoken string) {
 	if t.resumePoint == nil {
+		if t.separateRecovery && t.Transcript != "" && e.tracker.IsCurrent(t) {
+			e.obligations.settleForeground(spoken)
+		}
 		e.settleSpokenConfirmation(t, spoken)
 		return
 	}
@@ -317,6 +543,10 @@ func (e *Engine) finishObligation(t *Turn, spoken string) {
 	q := &e.obligations
 	for i, o := range q.stack {
 		if o.owner == t {
+			if o.missingSide(spoken) {
+				o.owner, o.failures = nil, 0
+				return
+			}
 			q.stack = append(q.stack[:i], q.stack[i+1:]...)
 			e.log.Info("turn: obligation spoken", "turn", t.ID, "source", o.checkpoint.ItemID, "depth", len(q.stack))
 			return
@@ -335,6 +565,14 @@ func (e *Engine) drainObligations() bool {
 		e.muted || e.hangingUp() || e.simFloor.last != nil || e.simFloor.active() || e.ctx == nil || e.ctx.Err() != nil {
 		return true
 	}
+	// The player releases the floor just before posting its receipt. Give
+	// a foreground turn that actually spoke a chance to settle any answers
+	// it covered before assigning their owner to a duplicate continuation.
+	if t := e.tracker.Current(); t != nil && t.separateRecovery && t.Transcript != "" && !t.Dead() {
+		if timing := t.Timings(); !timing.FirstContentOut.IsZero() && timing.CompletedAt.IsZero() {
+			return true
+		}
+	}
 	if owner := o.owner; owner != nil {
 		// A hesitation can yield an empty ASR final. There is no new user
 		// commit to consume the cut. Advance it before retrying so it cannot
@@ -346,6 +584,9 @@ func (e *Engine) drainObligations() bool {
 				return true
 			}
 			o.advance(*cp)
+			if o.stalls >= 2 {
+				return q.pending()
+			}
 		}
 		// A new caller can interrupt before synthesis even starts. A late
 		// completion receipt from that attempt must not pop its replacement.

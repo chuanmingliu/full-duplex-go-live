@@ -42,6 +42,15 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if e.joinReadyQuoteWait(text) || e.joinPriceFragment(text) {
 		return true
 	}
+	// Save an explicit edit before its first spoken words can be cut.
+	if args := e.sharedRiderProposal(text); args != "" {
+		e.stageSpokenProposal(text, args)
+		return true
+	}
+	if args := e.limitProposal(text); args != "" {
+		e.stageSpokenProposal(text, args)
+		return true
+	}
 	tier, question := quoteAndQuestion(text)
 	var choice map[string]any
 	if e.confirmsQuoteRevisions() && e.hasQuotedSelection() {

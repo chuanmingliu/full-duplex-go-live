@@ -5,10 +5,11 @@ import "strings"
 // Price and coverage share the callback's lifetime, but have independent
 // playback receipts. A follow-up may supply the price before the details.
 type quoteTotalPlayback struct {
-	amount  string
-	owner   string
-	heardBy string
-	pending bool
+	amount      string
+	owner       string
+	heardBy     string
+	pending     bool
+	replayFirst bool
 }
 
 func (p quoteTotalPlayback) readout() string {
@@ -49,10 +50,10 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 	}
 	changed := priceOnly || d.noteCoveragePlayed(turn.ID, text, truncated)
 	var totalPlayed bool
-	if owner && turn.Scripted && d.revisedBreakdown {
+	if owner && turn.Scripted && (d.revisedBreakdown || turn.ID != d.initialTurn) {
 		// A completed line premium may equal the total. Only the scripted
-		// final span is a receipt for the separate total announcement.
-		totalPlayed = strings.HasSuffix(quotePlaybackText(text), quotePlaybackText(total.readout()))
+		// total announcement retires the price, whichever end it plays at.
+		totalPlayed = strings.Contains(quotePlaybackText(text), quotePlaybackText(total.readout()))
 	} else {
 		totalPlayed = containsQuoteTotal(text, total.amount)
 	}
@@ -65,6 +66,11 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 	case truncated && (turn.ID == total.heardBy || owner && total.heardBy == ""):
 		total.heardBy = ""
 		total.pending = true
+		// The partial span can guide ordering but never proves delivery.
+		// A coverage-first request still keeps its original order.
+		if owner && !d.coverageRequested && interruptedTotalPrefix(r.SpokenText) {
+			total.replayFirst = true
+		}
 		reason = "total_interrupted"
 	case truncated && owner:
 		reason = "coverage_interrupted"
@@ -126,14 +132,29 @@ func (e *Engine) maybeResumeQuoteTotal() {
 	e.speakRemainingQuote(turn, d)
 }
 
+// Identify a total in flight, without treating its incomplete digits as
+// proof of the amount or copying them into the next response.
+func interruptedTotalPrefix(spoken string) bool {
+	prefix := strings.TrimRight(strings.TrimSpace(spoken), "0123456789０１２３４５６７８９一二两三四五六七八九零〇十百千万亿.．点,元块。")
+	return !otherQuoteAmount(prefix) && quoteTotalPrefix.MatchString(strings.ReplaceAll(prefix, "一共", "1共"))
+}
+
+// Keep the readout timestamp on the total regardless of its position.
+func (d *quoteDelivery) remainingQuoteParts() ([]string, int) {
+	parts := d.unheardCoverage()
+	if !d.total.pending {
+		return parts, -1
+	}
+	if d.total.replayFirst {
+		return append([]string{d.total.readout()}, parts...), 0
+	}
+	return append(parts, d.total.readout()), len(parts)
+}
+
 // Use the same clause boundaries on first delivery and after a cut. Only
 // the server's completed playback spans retire choices or the total.
 func (e *Engine) speakRemainingQuote(turn *Turn, d *quoteDelivery) {
-	parts := d.unheardCoverage()
-	details := len(parts)
-	if d.total.pending {
-		parts = append(parts, d.total.readout())
-	}
+	parts, price := d.remainingQuoteParts()
 	turn.Readout = strings.Join(parts, "")
 	turn.AppendResponse(turn.Opening + turn.Readout)
 	pipe := e.newSpeechPipe(turn, false)
@@ -141,7 +162,7 @@ func (e *Engine) speakRemainingQuote(turn *Turn, d *quoteDelivery) {
 	for i, part := range parts {
 		// One playback span per point. A second cut retires only finished
 		// clauses, and only the amount carries the price-readout timestamp.
-		pipe.PushFixed(part, i == details)
+		pipe.PushFixed(part, i == price)
 	}
 	pipe.Close()
 }

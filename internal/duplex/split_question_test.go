@@ -12,6 +12,43 @@ func TestObligationSplitQuestion(t *testing.T) {
 		first, tail string
 		joined      bool
 	}{
+		{"那，车损险这块。", "保额。", true},
+		{"那, 杯子这块。", "容量。", true},
+		{"那，材料这块儿。", "密度。", true},
+		{"那，车损险这块。", "免赔额是什么意思？", false},
+		{"那，解释车损险这块。", "保额。", false},
+		{"那，三者险呢，车损险这块。", "保额。", false},
+		{"那，杯子这块。", "还有温度。", false},
+		{"那，车损险这块。", "保，额。", false},
+		{"那要是报了保险。", "第二年续保会不会涨？", true},
+		{"要是杯盖没拧紧", "水会不会漏？", true},
+		{"杯盖没拧紧。", "水会不会漏？", false},
+		{"要是杯盖没拧紧？", "水会不会漏？", false},
+		{"要是杯盖没拧紧，怎么办。", "水会不会漏？", false},
+		{"如果气温低，杯盖没拧紧。", "水会不会漏？", false},
+		{"要是水会不会漏。", "盖子会不会掉？", false},
+		{"要是帮我改了。", "价格会不会涨？", false},
+		{"要是杯盖没拧紧。", "另外水会不会漏？", false},
+		{"要是杯盖没拧紧。", "对了房价会不会涨？", false},
+		{"要是杯盖没拧紧。", "水会不会漏，能赔？", false},
+		{"要是杯盖没拧紧。", "水会不会漏？能赔？", false},
+		{"要是杯盖没拧紧。", "水会不会漏还是烫？", false},
+		{"要是杯盖没拧紧。", "请看水会不会漏。", false},
+		{"要是杯盖没拧紧。", "讲讲水会不会漏。", false},
+		{"要是杯盖没拧紧。", "水会不会漏会不会烫？", false},
+		{"车损险这块儿。", "保额。", true},
+		{"杯壁这块。", "厚度。", true},
+		{"讲讲杯壁这块。", "厚度。", false},
+		{"杯壁这块？", "厚度。", false},
+		{"杯壁这块。", "容量是多少？", false},
+		{"车损险这块儿。", "重新报价。", false},
+		{"那车身被划了。", "没撞车那种。", true},
+		{"没撞车那种。", "能赔吗？", true},
+		{"那车身被划了，没撞车那种。", "能赔吗？", true},
+		{"没有密封圈那种。", "能用吗？", true},
+		{"请介绍没撞车那种。", "能赔吗？", false},
+		{"那车身被划了，没撞车那种。", "玻璃能赔吗？", false},
+		{"杯盖破了。", "没问题，另外那种。", false},
 		{"多拍几个角度够不够？", "还是？", true},
 		{"那玻璃险是单独买的？", "还是包含。", true},
 		{"这个杯盖是拧开的？", "还是按的？", true},
@@ -41,11 +78,11 @@ func TestObligationSplitQuestion(t *testing.T) {
 	} {
 		t.Run(tc.first+tc.tail, func(t *testing.T) {
 			cp := live.InterruptionContext{Request: tc.first, Segment: "先说第一步，"}
-			if got := splitQuestionTail(&cp, NormalizePhrase(tc.tail)); got != tc.joined {
+			if got := splitQuestionTail(&cp, tc.tail); got != tc.joined {
 				t.Fatalf("joined = %v, want %v", got, tc.joined)
 			}
 			cp.Completed = "第一点已经讲完。"
-			if splitQuestionTail(&cp, NormalizePhrase(tc.tail)) {
+			if splitQuestionTail(&cp, tc.tail) {
 				t.Fatal("merged after a completed clause")
 			}
 		})
@@ -141,6 +178,59 @@ func TestPhoneReplyOnlyFinishesFullyExplainedPair(t *testing.T) {
 				t.Errorf("%s stream %v: got %q want %q", tc.request, stream, got, want)
 			}
 		}
+	}
+}
+
+func TestFollowupNeedsAnUnfinishedPremise(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"那要是报了保险。", "第二年，续保，会不会涨？"},
+		{"那要是报了保险。", "另外，会不会涨？"},
+		{"要是杯盖没拧紧。", "水，会不会漏，保温呢？"},
+		{"定损完了之后怎么办？", "赔付大概多久到账？"},
+		{"帮我查查定损之后。", "赔付大概多久到账？"},
+		{"定损完了之后。", "另外，赔付多久到账？"},
+		{"定损完了之后。", "赔付多久到账，保费有变化吗？"},
+		{"定损完了之后。", "先给我报价。"},
+		{"定损完了之后。", "换个问题，水多久能烧开？"},
+		{"我有个问题，定损之后。", "多久能到账？"},
+	} {
+		if splitQuestionTail(&live.InterruptionContext{Request: pair[0]}, pair[1]) {
+			t.Errorf("swallowed a separate request %q / %q", pair[0], pair[1])
+		}
+	}
+}
+
+func TestObligationDetachedFragments(t *testing.T) {
+	for _, parts := range [][]string{
+		{"定损完了之后。", "赔付，大概多久到账？"},
+		{"水烧开以后。", "多久能放凉？"},
+		{"那要是报了保险。", "第二年续保会不会涨？"},
+		{"那要是报了保险。", "第二年续保，会不会涨？"},
+		{"要是杯盖没拧紧。", "水, 会不会漏？"},
+		{"要是杯盖没拧紧", "水会不会漏？"},
+		{"车损险这块儿。", "保额。"},
+		{"那车身被划了。", "没撞车那种。", "能赔吗？"},
+	} {
+		t.Run(parts[0], func(t *testing.T) {
+			opts := quoteConfig()
+			opts.Cfg.Duplex.InterruptionRecovery = true
+			e := New(opts, Deps{LLM: obligationModel{}})
+			defer e.Close()
+			e.enqueueSpeech(live.InterruptionContext{ItemID: "earlier", Request: "解释光的折射。"})
+			for _, part := range parts {
+				turn := e.beginCallerTurn(part, false)
+				e.commitTurn(turn)
+				if turn.Transcript != part || len(e.obligations.stack) != 1 || e.obligations.next().checkpoint.ItemID != "earlier" {
+					t.Fatalf("changed the transcript or scheduled a duplicate at %q", part)
+				}
+				turn.AppendResponse("这部分的情况是")
+				e.captureInterruption()
+			}
+			e.commitTurn(e.beginCallerTurn("那气压呢？", false))
+			if len(e.obligations.stack) != 2 || NormalizePhrase(e.obligations.next().checkpoint.Request) != NormalizePhrase(strings.Join(parts, "")) {
+				t.Fatal("expected one joined question plus the earlier obligation")
+			}
+		})
 	}
 }
 

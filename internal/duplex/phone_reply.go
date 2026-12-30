@@ -38,6 +38,7 @@ func blockChannelPitch(input string) bool {
 // recovery. Keep a leading acknowledgement with its clause so removing a
 // pitch cannot leave the caller with only "好的，".
 type phoneReply struct {
+	markup          dsmlGuard
 	claimRequest    string
 	claimNavigation bool
 	comparison      *spokenComparison
@@ -83,7 +84,19 @@ var bareReply = regexp.MustCompile(`^(嗯嗯?|好[的吧嘞呀啊咧啦哒]?|没
 var rejoined = regexp.MustCompile(`^(嗯|我|还|在的|在听|能听见|听得见)+$`)
 
 func (f *phoneReply) push(text string, final bool) string {
+	// Internal model markup must never reach speech, even when the caller
+	// explicitly requested navigation and the channel filter is disabled.
+	text = f.markup.push(text, final)
 	if !f.enabled {
+		// Forward every delta immediately. Keep only a short copy so a
+		// split acknowledgment ("没" + "问题") can be checked at EOF.
+		if !f.sent {
+			if len(f.lead)+len(text) > 96 {
+				f.sent = true
+			} else {
+				f.lead += text
+			}
+		}
 		return text
 	}
 	if f.stopped {
@@ -161,6 +174,28 @@ func (f *phoneReply) push(text string, final bool) string {
 // tool call or an existing readout already owns its own reply.
 func (f *phoneReply) finish(input string, needsReply bool) string {
 	tail := f.push("", true)
+	if f.markup.blocked {
+		f.stopped = true
+		if !f.enabled && !f.sent {
+			spoken := NormalizePhrase(f.lead)
+			if spoken == "" || bareReply.MatchString(spoken) {
+				f.clarified = true
+				if needsReply {
+					return "刚才没答好，您能再说一遍您的问题吗？"
+				}
+			}
+			return tail
+		}
+		if !f.sent {
+			// The channel filter may still have a safe, unpunctuated clause.
+			// Keep it, but do not mark a control-only response as answered.
+			if strings.TrimSpace(tail) != "" && !bareReply.MatchString(NormalizePhrase(tail)) {
+				return tail
+			}
+			tail = ""
+			f.clarified = true
+		}
+	}
 	if !f.enabled || f.sent || !needsReply {
 		return tail
 	}

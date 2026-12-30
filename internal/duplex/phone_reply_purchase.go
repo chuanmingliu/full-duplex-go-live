@@ -136,11 +136,38 @@ func (f *phoneReply) procedureReply(input string) string {
 	return ""
 }
 
+// A receipt for what was just heard can close an invitation. It cannot
+// dismiss a substantive reply, and a request to repeat stays open.
+var heardReceipt = regexp.MustCompile(`^(?:嗯|好|好的)?(?:两个|两种|两档|这两个|这两种|这两档)?都?听(?:到|清楚|清)了$`)
+
+// An echo of the caller's receipt is not an unanswered question. Only
+// strip that prefix after a standalone receipt. Classify the remaining
+// draft separately to keep any unfinished price, condition or explanation.
+var receiptEcho = regexp.MustCompile(`^(?:嗯|好|好的|对|那)*(?:您|你)?(?:这?两(?:个|档|种)(?:方案|报价|保额|价格)?)?(?:您|你)?都?听(?:到|清楚|清)了`)
+var receiptClose = regexp.MustCompile(`^就(?:行|好)了?(?:还有(?:哪儿|哪里|什么)不清楚的(?:跟我说|可以问我))?$`)
+var choiceInvitation = regexp.MustCompile(`^那?(?:您|你)(?:更)?(?:倾向|想选|打算选|考虑)(?:于)?哪(?:一)?(?:个|种|档)(?:方案|保额)?(?:呢|吗)?$`)
+
+// A generic offer can be cut at the comma before the invitation. Check
+// the entire remaining draft so a condition, term or price stays open.
+var quoteOfferLead = regexp.MustCompile(`^(?:嗯嗯?|好)?那?(?:您|你)(?:看|觉得)(?:这个|这份|这套)?(?:报价|价格|方案)还?合适的话`)
+
 func courtesyInvitation(request, reply string) bool {
 	ack := strings.TrimSuffix(strings.TrimSuffix(NormalizePhrase(request), "小翠儿"), "小翠")
-	if !bareReply.MatchString(ack) {
+	if !bareReply.MatchString(ack) && (strings.ContainsAny(request, "？?") || !heardReceipt.MatchString(ack)) {
 		return false
 	}
 	text := strings.TrimPrefix(NormalizePhrase(reply), "好的")
+	if heardReceipt.MatchString(ack) && !strings.ContainsAny(request, "？?") {
+		if echo := receiptEcho.FindString(text); echo != "" {
+			text = text[len(echo):]
+			if text == "" || receiptClose.MatchString(text) || choiceInvitation.MatchString(text) {
+				return true
+			}
+		}
+	}
+	if lead := quoteOfferLead.FindString(text); lead != "" && !strings.ContainsAny(request, "？?") {
+		tail := strings.TrimPrefix(text[len(lead):], "就")
+		return strings.HasPrefix("可以直接投保", tail)
+	}
 	return emptyInvitation.MatchString(text) || quoteInvitation.MatchString(text)
 }

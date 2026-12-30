@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/chuanmingliu/golive/internal/audio"
 	"github.com/chuanmingliu/golive/internal/endpoint"
@@ -411,6 +413,41 @@ func (e *Engine) onASREvent(ev asrEvent) {
 
 // --- a final asked for early ---
 
+// An edit ending on a selection verb has no value yet. Closing that ASR
+// stream can discard the provider's trailing words when it returns no final.
+// Keep it listening until more words arrive or the normal endpoint closes it.
+var unfinishedSelection = regexp.MustCompile(`(?:(?:都|全|就|先|也|再|统一|分别|险|保额|每人|每座|项|档|类|种)按|按照|改成|改为|换成|调到|调成|调至|调整到|调整为|提高到|降低到|升到|降到)(?:共享保?)?$`)
+
+func selectionInProgress(text string) bool {
+	return text != "" && !strings.ContainsAny(text, "？?") && unfinishedSelection.MatchString(NormalizePhrase(text))
+}
+
+// A short hypothesis can be a stale prefix when the caller has kept
+// speaking since the last ASR update. Closing on it forces the next words
+// onto a fresh connection. Keep the current stream until more words arrive
+// or the ordinary VAD endpoint closes it. Never extend that endpoint.
+func laggingTopic(text string, voicedSinceChange float64) bool {
+	// A connector followed by just one syllable is often the start of
+	// a new topic. Avoid splitting it at the first 40 ms pause even
+	// when the latest hypothesis arrived near the end of the syllable.
+	threshold := float64(2 * resumeVoicedMS)
+	if strings.HasPrefix(text, "那") && !bareReply.MatchString(strings.TrimPrefix(text, "那")) {
+		threshold = resumeVoicedMS / 2
+	}
+	if voicedSinceChange < threshold || completeQuestion.MatchString(text) || strings.ContainsAny(text, "。！？?!，,") {
+		return false
+	}
+	word := []rune(strings.TrimSpace(text))
+	if len(word) != 2 || !unicode.Is(unicode.Han, word[0]) || !unicode.Is(unicode.Han, word[1]) {
+		return false
+	}
+	switch text {
+	case "确认", "没有", "不用", "不要", "取消", "停止", "报价", "报吧":
+		return false
+	}
+	return !fillerThoughtComplete(text) && !asksToResume(text) && !neutralFiller.MatchString(text)
+}
+
 // maybeEarlyFinal asks the recognizer for its final word on the utterance so
 // far, a little way into a pause, and carries on listening on a new connection.
 //
@@ -457,8 +494,15 @@ func (e *Engine) maybeEarlyFinal() {
 	// Ask for a recognition update at the first short pause after a
 	// substantive phrase. Keep listening on the continuation stream.
 	// This never shortens the VAD endpoint or authorizes early playback.
-	if e.quoteConversation() && !run.continuation && e.vad.ActiveMS() >= 500 && run.lastText != "" {
-		wait = min(wait, 40)
+	if e.quoteConversation() && !run.continuation && e.vad.ActiveMS() >= 240 {
+		// For short interruptions the first partial can arrive after VAD
+		// close. Request the final while the continuation is still listening.
+		// Keep the longer pause for untranscribed sounds.
+		if run.lastText != "" {
+			wait = min(wait, 40)
+		} else {
+			wait = min(wait, 60)
+		}
 	}
 	pauseMS := wait
 	assisted := false
@@ -467,6 +511,14 @@ func (e *Engine) maybeEarlyFinal() {
 		assisted = true
 	}
 	if e.vad.TrailingSilenceMS() < float64(pauseMS) {
+		return
+	}
+	if !run.continuation && e.hold == nil && e.pendingInterruption == nil && !e.obligations.pending() &&
+		e.quoteConversation() && !e.assistantHasFloor() && !run.changedAt.IsZero() &&
+		laggingTopic(run.lastText, e.vad.ActiveMS()-run.activeAtChange) {
+		return
+	}
+	if e.quoteConversation() && selectionInProgress(run.lastText) {
 		return
 	}
 	if e.obligations.holdShortPrefix(run.continuation, run.lastText, e.vad.TrailingSilenceMS()) {
@@ -1118,6 +1170,15 @@ func (e *Engine) maybeSpeculate() {
 		windowMS = d.SpeculativeEagerMS
 	}
 	settleMS := d.SpeculativeSettleMS
+	// On the early-final path the default stability window can outlast the
+	// recognizer stream. For a settled, substantive partial with no floor
+	// hold, prepare the reply before handing the stream over. The final
+	// match still controls speech, history and tool execution.
+	if d.EarlyFinalMS > 0 && e.quoteConversation() && e.hold == nil &&
+		settleMS > 0 && settleMS < d.EarlyFinalMS && d.EarlyFinalMS < windowMS &&
+		len([]rune(run.lastText)) >= d.SpeculativeMinChars && !endpoint.Hesitation(run.lastText) {
+		windowMS = settleMS
+	}
 	if settleMS <= 0 || settleMS > windowMS {
 		settleMS = windowMS
 	}

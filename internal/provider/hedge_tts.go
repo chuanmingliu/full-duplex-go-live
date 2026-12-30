@@ -217,7 +217,9 @@ func (h *hedgedTTS) room(primary, spare *ttsSlot) bool {
 	if h.apart(primary, spare) {
 		return h.account(accountOf(spare)).spend(1, false)
 	}
-	if !h.budget.spend(1, false) {
+	// A refused lane can cause both connections to land on one key.
+	// In a pool, honour that key's limit as well as the hedge budget.
+	if (h.accounts > 1 && h.account(accountOf(spare)).full()) || !h.budget.spend(1, false) {
 		return false
 	}
 	// Same-account hedge admission retains its existing additions budget, but
@@ -351,6 +353,11 @@ type hedgedTTSStream struct {
 	closed  bool
 }
 
+func (h *hedgedTTS) resting(n int) bool {
+	p, ok := h.inner.(interface{ AccountResting(int) bool })
+	return ok && p.AccountResting(n)
+}
+
 // openSpare dials the second connection in the background.
 func (s *hedgedTTSStream) openSpare() {
 	s.mu.Lock()
@@ -362,7 +369,17 @@ func (s *hedgedTTSStream) openSpare() {
 	// after the first's; the provider gives another if that one is resting.
 	octx, want := s.ctx, accountOf(s.primary)
 	if s.tts.accounts > 1 {
-		want = (want + 1) % s.tts.accounts
+		first := want
+		for {
+			want = (want + 1) % s.tts.accounts
+			if want == first {
+				s.mu.Unlock()
+				return
+			}
+			if !s.tts.resting(want) {
+				break
+			}
+		}
 		octx = WithLane(s.ctx, want)
 		if !s.tts.account(want).spend(1, false) {
 			s.mu.Unlock()
@@ -446,8 +463,9 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 	s.mu.Lock()
 	primary, spare := s.primary, s.spare
 	apart := s.tts.apart(primary, spare)
-	if apart && !spare.busy.Load() && s.tts.account(accountOf(primary)).full() &&
-		(!s.tts.account(accountOf(spare)).full() || s.tts.roomier(accountOf(spare), accountOf(primary))) {
+	if apart && !spare.busy.Load() && !s.tts.resting(accountOf(spare)) &&
+		(s.tts.resting(accountOf(primary)) || (s.tts.account(accountOf(primary)).full() &&
+			(!s.tts.account(accountOf(spare)).full() || s.tts.roomier(accountOf(spare), accountOf(primary))))) {
 		// This account has had its minute's worth. The segment goes to the
 		// other if that one has not — or, if both have, when the other is the
 		// one that can take more: a count kept here is a belief, and the
@@ -459,6 +477,12 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 			"to_account", accountOf(primary)+1)
 	}
 	s.mu.Unlock()
+	// A real refusal is stronger evidence than a local request estimate.
+	// Keep the slot available after cooldown without reopening it early.
+	if spare != nil && s.tts.resting(accountOf(spare)) {
+		s.tts.made(primary)
+		return primary.stream.Synthesize(ctx, text)
+	}
 	wait, hedged := s.tts.hedgeDelay(IsUrgent(ctx), apart)
 	if hedged && spare == nil {
 		s.openSpare()

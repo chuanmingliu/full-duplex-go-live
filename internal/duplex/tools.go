@@ -38,11 +38,12 @@ import (
 
 // toolState is the engine's side.
 type toolState struct {
-	defs   []tools.Tool
-	byName map[string]tools.Tool
-	exec   tools.Executor
-	pool   *tools.Pool
-	memory *tools.Memory
+	speechWait *quoteSpeechWait
+	defs       []tools.Tool
+	byName     map[string]tools.Tool
+	exec       tools.Executor
+	pool       *tools.Pool
+	memory     *tools.Memory
 	// The requested quote contains changes to an as-yet-unmaterialized default.
 	quoteBaseDefault        bool
 	unresolvedQuoteRequests []unresolvedQuoteRequest
@@ -318,7 +319,9 @@ func (e *Engine) memoryBlock() string {
 		}
 		b.WriteString("等待期间，先回答不依赖结果的未答问题，再接着讲仍相关的未讲完要点。不要猜结果。用户追问结果时，如实说明进度。结果返回后，回答原来的工具请求，不重复刚才说过的话。")
 	}
-	if t := ts.lastResult; t != nil {
+	if task, queued := e.speechQuote(); queued {
+		fmt.Fprintf(&b, "\n【本次报价结果 %s 已返回，等待播报】%s\n本次金额由回调播报，不沿用先前报价，不再说还在计算。当前问题涉及保额时只用本次结果。", task.ID, lastResultLine(task))
+	} else if t := ts.lastResult; t != nil && e.pendingQuoteID() == "" {
 		memory, version := e.memorySnapshot()
 		if t.Request.MemoryVersion != version && !quoteResultMatchesMemory(t, memory) {
 			b.WriteString("\n以下为之前方案的报价，当前工作记忆中的方案已修改；不得把旧金额作为当前方案的价格。")
@@ -453,6 +456,7 @@ func (e *Engine) isServerTool(name string) bool {
 func (e *Engine) onServerCalls(job backendJob, calls []provider.ToolCall) {
 	ts := e.tools
 	e.ensureUserRecorded(job.turn)
+	previousWait, original := e.waitingAnswer, calls
 	calls = e.collectWaitingAnswer(job.turn, calls)
 	p := &pendingResponse{delegationID: job.delegationID, turn: job.turn, calls: calls, outputs: map[string]string{}, createdAt: time.Now(), server: true}
 	folded := foldedIntoComparison(calls)
@@ -477,6 +481,20 @@ func (e *Engine) onServerCalls(job backendJob, calls []provider.ToolCall) {
 		case t.Async:
 			out, taskID, coalesced := e.submitTask(job, c, t)
 			p.outputs[c.ID] = out
+			if taskID != "" {
+				p.asyncSubmitted = true
+			} else if len(calls) == 1 && c.Name == "quote_total" {
+				e.retireCoveredEdit(p)
+			}
+			// An interruption can queue a generated answer before we know if
+			// a task will run. A staged proposal has no wait to fill. Skip only
+			// this new placeholder when the readback covers the entire request.
+			if a := e.waitingAnswer; taskID == "" && previousWait == nil && a != nil && a.caller == job.turn &&
+				a.text == "" && job.turn.interruption != nil && len(calls) == 1 && c.Name == "quote_total" {
+				if _, answer := tools.TakeWaitingAnswer(original[0].Arguments); answer == "" && e.validatedQuotePrompt(p) != "" {
+					e.waitingAnswer = nil
+				}
+			}
 			if taskID != "" && len(calls) == 1 && e.hasWaitingAnswer() {
 				e.recordContinuation(p)
 				e.drainDeferred()
@@ -956,6 +974,9 @@ func (e *Engine) submitTask(job backendJob, c provider.ToolCall, t tools.Tool) (
 			ts.quoteTaskRevision = ts.quoteRevisionSerial
 			ts.quoteTaskSingleRevision = stagedRevision != nil && ts.confirmedRevision != previousConfirmation &&
 				stagedRevision.ID == ts.confirmedRevision && len(stagedRevision.Selection) > 0 && len(stagedRevision.Configs) == 0
+			if ts.quoteTaskSingleRevision {
+				e.retireConfirmedStage(job.turn, stagedRevision)
+			}
 			ts.bindRevisedBreakdown(stagedRevision, task.ID, job.turn)
 		}
 	}
@@ -1051,6 +1072,14 @@ func (e *Engine) onTaskDone(task *tools.Task) {
 		delete(ts.recent, task.Tool.Name)
 	}
 	ts.deliveries = append(ts.deliveries, taskDelivery{task: task, origin: origin, coalesced: coalesced})
+	if w := ts.speechWait; w != nil && w.id == task.ID {
+		current, _ := e.speechQuote()
+		if current != task {
+			current = nil
+		}
+		w.result.Store(speechFacts(current, true))
+		ts.speechWait = nil
+	}
 	e.deps.Emit(live.TaskEvent{Envelope: live.Envelope{Type: live.ExtTask}, TaskID: task.ID, Tool: task.Tool.Name, Status: "done",
 		MemoryVersion: task.Request.MemoryVersion, TookMS: task.Result.Took.Milliseconds(), Error: errString(task.Result.Err)})
 	e.maybeDeliver()

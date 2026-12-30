@@ -56,6 +56,9 @@ type pendingResponse struct {
 	// ack is due, it is not said.
 	scriptedTask string
 	generatedAck bool
+	// A task can run without a spoken acknowledgment. Its actual result
+	// arrives later and should still follow any unanswered questions.
+	asyncSubmitted bool
 	// server: the engine's own tools made the calls (onServerCalls), and
 	// the continuation is the engine's to retire when the caller has gone
 	// on. A client's function result (ContinueResponse) is the point of
@@ -89,6 +92,7 @@ func (p *pendingResponse) missing() []string {
 type backendJob struct {
 	directReply  string
 	phoneFilter  phoneReply
+	quoteSpeech  *quoteSpeechGuard
 	request      string // newest caller input, captured on the loop for skill selection
 	turn         *Turn
 	delegationID string
@@ -302,10 +306,21 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	// renderer appends business guidance to the latest caller message and
 	// would otherwise break the continuity of a corrected question.
 	job.phoneFilter.readHistory(e.history)
-	if job.directReply == "" && job.phoneFilter.purchase && turn.waitingTask == "" && turn.waitingAnswerFor == nil &&
-		turn.interruption == nil && turn.resumePoint == nil && turn.combined == nil && !turn.QuoteResult &&
-		turn.questionPrefix == "" && !e.productPageOpened && !e.wechatAdded && !e.obligations.pending() {
-		job.directReply = job.phoneFilter.procedureReply(turn.Transcript)
+	if !front {
+		job.quoteSpeech = e.newQuoteSpeechGuard(turn)
+	}
+	if job.directReply == "" && !front && job.phoneFilter.enabled && turn.waitingTask == "" && turn.waitingAnswerFor == nil &&
+		turn.resumePoint == nil && turn.combined == nil && !turn.QuoteResult &&
+		turn.questionPrefix == "" && !e.productPageOpened && !e.wechatAdded {
+		// A complete reporting question is independently answerable when the
+		// queue owns the interrupted explanation. Never take over a turn
+		// that still has to produce the recovery in the same response.
+		standalone := turn.interruption == nil && !e.obligations.pending()
+		if standalone && job.phoneFilter.purchase {
+			job.directReply = job.phoneFilter.procedureReply(turn.Transcript)
+		} else if standalone || turn.separateRecovery {
+			job.directReply = job.phoneFilter.reportingSteps(turn.Transcript)
+		}
 	}
 	if !front && reason == "tool_result" && turn.quotePrompt != "" {
 		job.directReply = turn.quotePrompt
@@ -583,6 +598,11 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	repeatedReadout := turn.readoutFilter()
 	if turn.combined != nil {
 		req = turn.combined.request(req)
+		if !job.front && directReply == "" {
+			// A previously approved missing side still goes through every
+			// filter below. No need to wait for another rewrite to arrive.
+			directReply = turn.combined.fixedComparison()
+		}
 	} else if turn.resumePoint != nil {
 		if !job.front && directReply == "" {
 			var followup string
@@ -599,6 +619,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 			directReply = interruptedDefinition(turn.resumePoint, followup)
 		}
 		repeatedReadout = newResumeRepeatFilter(req.Messages)
+		repeatedReadout.played = completedClauses(turn.resumePoint.Completed)
 		req = resumeRequest(req, turn.resumePoint)
 	} else if caller := turn.waitingAnswerFor; caller != nil {
 		req = waitingAnswerRequest(req, caller)
@@ -685,7 +706,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 			pipe.Push(text)
 		}
 	}
-	pushText := func(text string) { emitText(filter.push(text, false)) }
+	pushText := func(text string) { emitText(job.quoteSpeech.push(filter.push(text, false), false)) }
 	var calls []provider.ToolCall
 	var usage provider.TokenUsage
 	started := time.Now()
@@ -746,7 +767,7 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	if turn.combined != nil {
 		text := turn.combinedText(combined.String())
-		if failed || text == "" {
+		if failed || text == "" || !job.quoteSpeech.safeCombined(text) {
 			e.log.Warn("turn: invalid combined continuation, retrying separately", "turn", turn.ID)
 			e.post(func() { e.settleCombined(turn, "", false) })
 		} else {
@@ -760,13 +781,13 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	if !failed && len(calls) == 0 && e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
 		pushText(e.finishQuoteClarification(ctx, turn, full.String()))
 	}
-	emitText(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""))
+	emitText(job.quoteSpeech.push(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""), true))
 	text := full.String()
 	if turn.combined != nil {
 		pipe.pushCombined(text[fixedBytes:])
 	}
 	turn.AppendResponse(text[fixedBytes:])
-	if !failed && len(calls) == 0 && turn.combined == nil && !turn.Scripted && !turn.QuoteResult {
+	if !failed && len(calls) == 0 && turn.combined == nil && (!turn.Scripted || turn.resumePoint != nil) && !turn.QuoteResult {
 		turn.mu.Lock()
 		turn.finalAnswer = !filter.clarified
 		turn.mu.Unlock()
@@ -778,6 +799,12 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		"tool_calls", len(calls),
 		"cached_prompt_tokens", usage.CachedInputTokens,
 		"ms", time.Since(started).Milliseconds())
+	// Closing a silent pipe wakes the scheduler. Posting a call and
+	// executing it are separate events. Keep the caller current across
+	// that gap, including speculative calls still waiting for commitment.
+	if len(calls) > 0 && !failed && !job.front {
+		turn.dispatchPending.Store(true)
+	}
 	pipe.Close()
 
 	if len(calls) > 0 && !failed {
@@ -786,6 +813,9 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		// certain, and if that turn is abandoned instead, nobody ever hears of
 		// it.
 		if !turn.awaitCommit(ctx.Done()) {
+			if turn.dispatchPending.Swap(false) {
+				e.wake()
+			}
 			return
 		}
 		// Registered before it is announced: an application on the same machine
@@ -794,17 +824,17 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 		if job.front {
 			e.post(func() { e.onDelegateCalls(job, calls) })
 		} else if mine, theirs := e.splitCalls(calls); len(theirs) == 0 {
-			e.post(func() { e.onServerCalls(job, mine) })
+			e.postToolDispatch(turn, func() { e.onServerCalls(job, mine) })
 		} else {
 			if len(mine) > 0 {
 				// Both kinds in one response: the engine's are run and their
 				// outputs wait with the application's; the backend resumes
 				// when all are in.
-				e.post(func() { e.onServerCallsAmong(job, mine, theirs) })
+				e.postToolDispatch(turn, func() { e.onServerCallsAmong(job, mine, theirs) })
 			} else {
 				// Capture the settled application batch; calls is reassigned
 				// below while this callback may already be running.
-				e.post(func() { e.onToolCalls(job, theirs) })
+				e.postToolDispatch(turn, func() { e.onToolCalls(job, theirs) })
 			}
 			calls = theirs
 			for i, call := range calls {
@@ -1066,6 +1096,7 @@ func (e *Engine) resumeToolSpeech(p *pendingResponse) {
 	turn.DelegationID = p.delegationID
 	turn.originRequest = p.turn.originalRequest()
 	turn.continuationOrigin = taskOriginFromTurn(p.turn)
+	e.bindStageReadback(p, turn)
 	if p.generatedAck {
 		// A generated wait reply can include an independent explanation.
 		turn.ackOnly = !explanationCue.MatchString(turn.originRequest) && !checkoutQuestion(NormalizePhrase(turn.originRequest))
@@ -1095,7 +1126,7 @@ func (e *Engine) sayAck(p *pendingResponse) {
 	}
 	delete(ts.ackPending, p.scriptedTask)
 	delete(ts.ackGraceStarted, p.scriptedTask)
-	if e.obligations.pending() {
+	if e.obligations.pending() && (!e.currentQuoteReceipt(p) || e.runningQuoteReply(p) == "") {
 		return
 	}
 	if p.generatedAck && e.continuationSuperseded(p) {
@@ -1355,6 +1386,20 @@ func (e *Engine) wake() {
 	})
 }
 
+// A synchronous tool result finishes the caller's current request. It must
+// keep the floor ahead of a recovery turn, which would otherwise replace
+// the origin and can take several seconds to speak. Never promote an async
+// task's acknowledgment, an older server response or a client delegation.
+func (e *Engine) currentFunctionResult() bool {
+	if len(e.continuations) == 0 {
+		return false
+	}
+	p := e.continuations[0]
+	return p.server && !p.asyncSubmitted && p.scriptedTask == "" && p.scripted == "" && !p.generatedAck &&
+		len(p.coalescedCalls) == 0 && len(p.calls) > 0 && p.complete() && p.turn != nil &&
+		p.turn.Transcript != "" && p.turn.Committed() && !p.turn.Scripted && e.tracker.IsCurrent(p.turn)
+}
+
 // drainDeferred starts the next thing that has been waiting for a quiet caller
 // and a free floor: a function result to read back, then something an
 // application asked to have said.
@@ -1375,7 +1420,20 @@ func (e *Engine) drainDeferred() {
 	if e.waitingForCallerCue() {
 		return
 	}
-	if e.drainObligations() {
+	// Do not replace the submitting turn in the short ready-result grace.
+	// Task completion, supersession and sayAck all release this hold.
+	if ts := e.tools; e.obligations.pending() && ts != nil && ts.ackGraceStarted[ts.quoteTaskID] {
+		if origin := e.tracker.Current(); origin != nil && ts.origins[ts.quoteTaskID].turnID == origin.ID {
+			return
+		}
+	}
+	receipt := e.obligations.pending() && len(e.continuations) > 0 &&
+		e.currentQuoteReceipt(e.continuations[0]) && e.runningQuoteReply(e.continuations[0]) != ""
+	if e.obligations.pending() && (e.currentFunctionResult() || receipt) {
+		if e.muted || e.hangingUp() || e.ctx == nil || e.ctx.Err() != nil {
+			return
+		}
+	} else if e.drainObligations() {
 		return
 	}
 	if len(e.continuations) == 0 && len(e.commentary) == 0 {
@@ -1529,4 +1587,14 @@ func (e *Engine) warmPrefix(reason string) {
 		}
 		e.log.Debug("think: prefix warmed", "reason", reason, "ms", time.Since(started).Milliseconds())
 	}()
+}
+
+// postToolDispatch hands off the turn in one engine-loop operation. The
+// submission itself may synchronously queue a receipt or start a continuation,
+// so the hold ends on entry, not when an asynchronous tool finishes.
+func (e *Engine) postToolDispatch(turn *Turn, submit func()) {
+	e.post(func() {
+		turn.dispatchPending.Store(false)
+		submit()
+	})
 }

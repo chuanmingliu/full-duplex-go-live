@@ -49,7 +49,10 @@ func (e *Engine) interruptionSnapshot() *live.InterruptionContext {
 		return nil
 	}
 	if completed == "" && cutting == "" && draft == "" {
-		if e.managesObligations() && request != "" && (turn.resumePoint != nil || unansweredRequest(request)) {
+		// Preserve spoken-answer requests even before generation starts. A
+		// tool continuation's origin is not a second caller instruction.
+		direct := turn.Transcript != "" && (unansweredInstruction(request) || unpunctuatedQuestion.MatchString(request))
+		if e.managesObligations() && request != "" && (turn.resumePoint != nil || unansweredRequest(request) || direct) {
 			return &live.InterruptionContext{ItemID: turn.ID, Revision: turn.Revision, Request: excerpt(request, 256, false)}
 		}
 		// Inference had not produced any answer yet. The caller is adding to

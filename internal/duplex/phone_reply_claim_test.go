@@ -67,3 +67,22 @@ func TestPhoneClaimRepeatAndStream(t *testing.T) {
 		t.Fatalf("appended pitch: %q", got)
 	}
 }
+
+func TestReportingStepsRequireWholeQuestion(t *testing.T) {
+	for _, q := range []string{"请问，出险后怎么报案？", "异地出险报案，怎么弄？", "发生事故后如何办理报案？", "报案流程是什么？"} {
+		f := newPhoneReply(true, q)
+		if f.reportingSteps(q) != claimContact {
+			t.Errorf("missing procedure for %s", q)
+		}
+		f.previous = NormalizePhrase(claimContact)
+		if f.reportingSteps(q) != "" {
+			t.Fatal("repeated reporting instructions")
+		}
+	}
+	for _, q := range []string{"我不想报案。", "异地出险报案。", "怎么报案，还用拍照吗？", "已经报案了，怎么弄？", "有人受伤了，怎么报案？", "请帮我报案", "在APP里怎么报案？", "报案后能赔多少？"} {
+		f := newPhoneReply(true, q)
+		if f.reportingSteps(q) != "" {
+			t.Errorf("overrode a different request: %s", q)
+		}
+	}
+}

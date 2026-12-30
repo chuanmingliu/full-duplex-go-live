@@ -217,6 +217,36 @@ func TestInterruptedInvitationAfterAcknowledgmentIsNotOpenWork(t *testing.T) {
 		keep          bool
 	}{
 		{"好的，小翠。", "您还有哪儿想了解的？", false},
+		{"两个都听到了。", "嗯对，两个方案您都听到了，", false},
+		{"两个都听到了。", "嗯，您听到了就行。", false},
+		{"这两档都听清了。", "好，您听清了就好。", false},
+		{"两个都听到了。", "您听到了就行，还有哪儿不清楚的跟我说。", false},
+		{"两个都听到了。", "您听到了就行，差价是180元。", true},
+		{"两个都听到了。", "您听到了就行，还有哪儿不清楚的跟我说。车损险保的是自己的车。", true},
+		{"两个都听到了，哪个更划算？", "您听到了就行。", true},
+		{"两个都听到了？", "您听到了就行。", true},
+		{"这两档都听清了。", "好，那您两档都听清了，您还有哪儿想了解的？", false},
+		{"两个都听到了。", "嗯，两个方案您都听到了，您倾向哪个方案呢？", false},
+		{"两个都听到了。", "两个方案您都听到了，差价是180元。", true},
+		{"两个都听到了。", "两个方案您都听到了，投保前记得仔细核对。", true},
+		{"两个都听到了，再说下差价。", "两个方案您都听到了，", true},
+		{"两个都听到了？", "嗯对，两个方案您都听到了，", true},
+		{"两个都没听到。", "两个方案您都听到了，", true},
+		{"两个都听到了。", "您还有哪儿想了解的？", false},
+		{"两个都听到了。", "嗯，那您看这个报价还合适的话，", false},
+		{"两个都听到了。", "您看这个报价合适的话，就可以直接投保。", false},
+		{"好的。", "您看这份方案还合适的话，可以直接投", false},
+		{"听到了。", "您看这个报价合适的话，就可以直接投保，但要先核对条款。", true},
+		{"听到了。", "您看这个报价合适的话，投保前要确认生效日期。", true},
+		{"听到了。", "嗯，那您看这个报价还合适的话，保费是六千元。", true},
+		{"我说怎么购买。", "嗯，那您看这个报价还合适的话，", true},
+		{"两个都听到了，怎么投保？", "您看这个报价合适的话，就可以直接投保。", true},
+		{"可以？", "您看这个报价合适的话，就可以直接投保。", true},
+		{"嗯，都听清楚了。", "您还有别的想了解的吗？", false},
+		{"听到了。", "您刚才问的免赔额，是您要自己承担的部分。", true},
+		{"两个都没听到。", "您还有哪儿想了解的？", true},
+		{"听到了，另一个呢？", "您还有哪儿想了解的？", true},
+		{"两个都听到了吗？", "您还有哪儿想了解的？", true},
 		{"嗯。", "您还有别的想了解的吗？", false},
 		{"好。", "好的，您还有其他问题要问吗？", false},
 		{"免赔额是什么意思？", "您还有别的想了解的吗？", true},
@@ -229,6 +259,23 @@ func TestInterruptedInvitationAfterAcknowledgmentIsNotOpenWork(t *testing.T) {
 		turn.AppendResponse(tc.draft)
 		if got := e.interruptionSnapshot() != nil; got != tc.keep {
 			t.Errorf("%q / %q: keep=%v", tc.caller, tc.draft, got)
+		}
+	}
+}
+
+func TestInterruptedQuoteOfferDoesNotResumeAfterReceipt(t *testing.T) {
+	for _, draft := range []string{"嗯，那您看这个报价还合适的话，", "嗯，您听到了就行。"} {
+		e, _, _, turn := coalescedQuote(t)
+		e.opts.Cfg.Duplex.InterruptionRecovery = true
+		turn.Transcript = "两个都听到了。"
+		turn.mu.Lock()
+		turn.streamingDraft = draft
+		turn.mu.Unlock()
+		e.captureInterruption()
+		next := e.beginCallerTurn("请问。", false)
+		e.commitTurn(next)
+		if next.interruption != nil || e.obligations.pending() {
+			t.Fatalf("courtesy close %q became unfinished work: %+v", draft, next.interruption)
 		}
 	}
 }

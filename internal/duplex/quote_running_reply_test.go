@@ -25,6 +25,13 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 		{"没有其他调整，就按三百万重新报总价。", true},
 		{"没有其他调整了，麻烦重新报个总价。", true},
 		{"其他都不变。", true},
+		{"你报吧。", true},
+		{"那请您直接报个总价吧。", true},
+		{"请再帮我算一下吧。", true},
+		{"你报吧，车损险含划痕吗？", false},
+		{"先别报吧。", false},
+		{"算了吧。", false},
+		{"你报吧？", false},
 		{"没有，就这个。", true},
 		{"没有，就这个，免赔额怎么理解？", false},
 		{"确认吗？", false},
@@ -53,6 +60,10 @@ func TestRunningQuoteReplyUsesCurrentTaskOnly(t *testing.T) {
 	ts.quoteRevisionSerial--
 	ts.lastResult = nil
 	p.calls[0] = revisionCall("{}")
+	p.turn.Transcript = "你报吧。"
+	if e.runningQuoteReply(p) != "" {
+		t.Fatal("unconfirmed imperative treated as a confirmed calculation")
+	}
 	task.Request.Arguments = []byte("{}")
 	for _, q := range []string{"那就先按认方案报个总价吧。", "我说多少钱？", "好的，先按默认方案报个总价吧。", "那先按默认方案。", "先按默认方案报个总价吧。", "我确认一下，你先按默认方案给我报个总价吧。"} {
 		p.turn.Transcript = q
@@ -94,5 +105,25 @@ func TestPlayedQuoteDoesNotResumeAnInterruptedAcknowledgment(t *testing.T) {
 		if got := e.interruptionSnapshot() != nil; got != tc.resume {
 			t.Errorf("%q played=%t: got resume=%t", tc.input, tc.complete, got)
 		}
+	}
+}
+
+func TestSynthesisOriginDoesNotMoveMetrics(t *testing.T) {
+	now := time.Now()
+	child := &Turn{continuationOrigin: taskOrigin{turnID: "a", speechEndAt: now, endSilenceMS: 380}}
+	if !child.synthesisOrigin().Equal(now.Add(-380*time.Millisecond)) || !child.Timings().SpeechEndAt.IsZero() {
+		t.Fatal("missing continuation deadline or changed latency origin")
+	}
+	child.QuoteResult = true
+	if !child.synthesisOrigin().IsZero() {
+		t.Fatal("quote callback inherited caller deadline")
+	}
+	child.QuoteResult = false
+	child.MarkSpeechEnd(now, 0, 180)
+	if !child.synthesisOrigin().Equal(now.Add(-180 * time.Millisecond)) {
+		t.Fatal("parent overrode newest caller")
+	}
+	if !(&Turn{}).synthesisOrigin().IsZero() {
+		t.Fatal("unconfirmed speculation got an origin")
 	}
 }

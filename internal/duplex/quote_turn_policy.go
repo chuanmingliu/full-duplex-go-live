@@ -32,6 +32,10 @@ func (e *Engine) comparedLiabilityOption(text string) (selected map[string]any, 
 	}
 	var comparison struct{ Configs []map[string]any }
 	if pending := e.tools.quoteRevision; pending != nil {
+		if len(pending.Configs) == 1 && pending.Configs[0]["三者险"] != nil {
+			// A proposed hypothetical is not evidence of a priced choice.
+			return nil, true
+		}
 		if len(tiers) == 0 || len(pending.Configs) < 2 {
 			return nil, false
 		}
@@ -41,8 +45,28 @@ func (e *Engine) comparedLiabilityOption(text string) (selected map[string]any, 
 		}
 		comparison.Configs = pending.Configs
 	} else if last := e.tools.lastResult; last != nil && last.Tool.Name == "quote_total" {
-		if json.Unmarshal(last.Request.Arguments, &comparison) != nil || len(comparison.Configs) < 2 {
+		if json.Unmarshal(last.Request.Arguments, &comparison) != nil || len(comparison.Configs) == 0 {
 			return nil, false
+		}
+		if len(comparison.Configs) == 1 {
+			option := comparison.Configs[0]
+			if option["三者险"] == nil {
+				return nil, false
+			}
+			// For a single alternative the topic cache can still hold that
+			// alternative when the caller repeats the base. A unique amount
+			// matching the verified base is no change, never a new proposal.
+			if limits := spokenLimits(text); len(limits) == 1 {
+				base := canonicalLiabilityAmount(text[limits[0][0]:limits[0][1]])
+				if base != "" && option["三者险"] != base && e.verifiedComparedTier(base) != nil {
+					return nil, false
+				}
+			}
+			tier := standaloneComparisonChoice(text)
+			if tier == "" || len(tiers) != 1 || tiers[0] != tier || option["三者险"] != tier || e.verifiedComparedTier(tier) == nil {
+				return nil, true
+			}
+			return option, false
 		}
 		// A split ASR comparison may never have populated the spoken tier
 		// cache. Only a current, confirmed comparison can supply that context.

@@ -37,3 +37,15 @@ func (f *phoneReply) claimFallback() string {
 	}
 	return claimContact
 }
+
+// A bare process question can use the existing reporting instructions.
+// Require the whole request to match. A real incident, a channel preference,
+// an exception or a second question still needs the ordinary answer path.
+var plainClaimProcess = regexp.MustCompile(`^(?:那|请问|我想问一下|请教一下|一般|如果|要是)*(?:异地|在外地|外地|本地)?(?:出险|发生事故|出了事故)?(?:了|后|的话)?(?:(?:怎么|如何|怎样|咋)(?:办理|进行)?报案|报案(?:流程是什么|怎么操作|怎么弄|怎么报|怎么办|如何办理|咋弄))(?:呢|啊|呀)?$`)
+
+func (f *phoneReply) reportingSteps(input string) string {
+	if !f.enabled || !plainClaimProcess.MatchString(NormalizePhrase(input)) || strings.HasSuffix(f.previous, NormalizePhrase(claimContact)) {
+		return ""
+	}
+	return claimContact
+}

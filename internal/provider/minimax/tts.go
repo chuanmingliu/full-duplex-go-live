@@ -467,6 +467,21 @@ func orDefault(v, def float64) float64 {
 	return v
 }
 
+func (s *stream) reconnect(ctx context.Context) error {
+	// Open selects an eligible account. Persistent streams also reconnect
+	// on prewarm and on the next segment without going through Open.
+	if s.tts.rests.resting(s.account, time.Now()) {
+		return fmt.Errorf("minimax tts: account is cooling down")
+	}
+	// A rejected reconnect must rest the same key as a rejected initial
+	// handshake. Otherwise a failed prewarm is retried by the next segment.
+	if err := s.connect(ctx); err != nil {
+		s.tts.rest(s.account, err)
+		return err
+	}
+	return nil
+}
+
 func (s *stream) connect(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -552,7 +567,7 @@ func (s *stream) Synthesize(ctx context.Context, text string) (<-chan provider.T
 			return nil, fmt.Errorf("minimax tts: background connection cannot reconnect")
 		}
 		s.dropConn()
-		if err := s.connect(ctx); err != nil {
+		if err := s.reconnect(ctx); err != nil {
 			s.busy.Unlock()
 			return nil, err
 		}
@@ -686,7 +701,7 @@ func (s *stream) Prewarm(ctx context.Context) error {
 		return fmt.Errorf("minimax tts: background connection cannot reconnect")
 	}
 	s.dropConn()
-	return s.connect(ctx)
+	return s.reconnect(ctx)
 }
 
 // readAudio consumes one segment. flushed says whether this segment sent a
@@ -725,8 +740,15 @@ func (s *stream) readAudio(ctx context.Context, out chan<- provider.TTSChunk, fl
 			return
 		}
 		if frame.BaseResp != nil && frame.BaseResp.StatusCode != 0 {
-			s.emit(ctx, out, provider.TTSChunk{Err: fmt.Errorf("minimax tts: status %d: %s",
-				frame.BaseResp.StatusCode, frame.BaseResp.StatusMsg)})
+			code := frame.BaseResp.StatusCode
+			err := fmt.Errorf("minimax tts: status %d: %s", code, frame.BaseResp.StatusMsg)
+			// Some limits are only checked at task_continue. Avoid paying a
+			// fresh handshake on every subsequent segment. Invalid content
+			// and transient transport errors must not disable the account.
+			if code == 1008 || paceCodes[code] {
+				s.tts.rest(s.account, &refusal{status: code, err: fmt.Errorf("minimax tts: synthesis refused with status %d", code)})
+			}
+			s.emit(ctx, out, provider.TTSChunk{Err: err})
 			s.dropConn()
 			return
 		}

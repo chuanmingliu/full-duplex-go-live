@@ -45,6 +45,7 @@ type fakeT2A struct {
 	// beforeContinue can hold a reply while a test establishes that the
 	// synthesis is active; it runs before any audio or final frame is sent.
 	beforeContinue func()
+	refuseContinue int
 }
 
 func (f *fakeT2A) record(event string) {
@@ -105,6 +106,10 @@ func (f *fakeT2A) handler() http.HandlerFunc {
 			case "task_start":
 				_ = write(map[string]any{"event": "task_started"})
 			case "task_continue":
+				if f.refuseContinue != 0 {
+					_ = write(map[string]any{"event": "task_failed", "base_resp": map[string]any{"status_code": f.refuseContinue}})
+					return
+				}
 				if f.beforeContinue != nil {
 					f.beforeContinue()
 				}
@@ -731,5 +736,47 @@ func TestTwoFlushedSegmentsInARow(t *testing.T) {
 			t.Fatalf("segment %d (%q) produced no audio: it took the previous segment's "+
 				"flush acknowledgement", i, text)
 		}
+	}
+}
+
+func TestRefusalAfterHandshakeAvoidsRedial(t *testing.T) {
+	for _, status := range []int{1008, 1002, 2202} {
+		f := &fakeT2A{refuseContinue: status}
+		c := poolClient(serveFakeT2A(t, f), "test")
+		ctx := context.Background()
+		s, err := c.Open(ctx, provider.TTSOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := s.(*stream)
+		ch, err := st.Synthesize(ctx, "示例。")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := <-ch; got.Err == nil {
+			t.Fatalf("%d: missing refusal", status)
+		}
+		for range ch {
+		}
+		want := status != 2202
+		if c.rests.resting(0, time.Now()) != want {
+			t.Fatalf("wrong cooldown for %d", status)
+		}
+		if err := st.Prewarm(ctx); (err != nil) != want {
+			t.Fatalf("%d: prewarm returned %v", status, err)
+		}
+		if want {
+			if _, err := s.Synthesize(ctx, "下一句。"); err == nil {
+				t.Fatalf("%d: attempted a refused account", status)
+			}
+			if len(f.events()) != 2 {
+				t.Fatalf("redialled during cooldown: %v", f.events())
+			}
+			c.rests.set(0, time.Now().Add(-time.Second))
+			if err := st.Prewarm(ctx); err != nil {
+				t.Fatalf("did not recover after cooldown: %v", err)
+			}
+		}
+		s.Close()
 	}
 }

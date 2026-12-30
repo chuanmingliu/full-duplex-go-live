@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -16,16 +17,18 @@ const quoteConfirmationInstructions = `本通话开启后续报价确认。已�
 const quoteRevisionSaved = `本次提交已登记，尚未计算。不要重复提交已登记的相同参数或已处理的 request_id。若主提示仍列有尚未登记的要求，先处理其余要求；否则直接依据 pending_revision 复述具体保障和选项，自然询问还有哪些保障需要调整，等待来电人的下一次发言。本轮已经完整问过就结束，不重复询问。不概括调整项数，不说正在计算。`
 
 type pendingQuoteRevision struct {
-	ResumeBreakdown bool             `json:"-"`
-	NeedsMedical    bool             `json:"needs_medical_scope_or_limit,omitempty"`
-	MedicalScope    string           `json:"medical_scope,omitempty"`
-	ID              string           `json:"revision_id"`
-	Config          map[string]any   `json:"config,omitempty"`
-	Selection       map[string]any   `json:"selection,omitempty"`
-	Configs         []map[string]any `json:"configs,omitempty"`
-	Memory          json.RawMessage  `json:"-"`
-	PlanVersion     int              `json:"-"`
-	TurnID          string           `json:"-"`
+	comparisonSource *tools.Task      // verified before staging pauses the delivery
+	ResumeBreakdown  bool             `json:"-"`
+	NeedsMedical     bool             `json:"needs_medical_scope_or_limit,omitempty"`
+	MedicalScope     string           `json:"medical_scope,omitempty"`
+	ID               string           `json:"revision_id"`
+	Config           map[string]any   `json:"config,omitempty"`
+	Selection        map[string]any   `json:"selection,omitempty"`
+	Configs          []map[string]any `json:"configs,omitempty"`
+	Memory           json.RawMessage  `json:"-"`
+	PlanVersion      int              `json:"-"`
+	TurnID           string           `json:"-"`
+	readback         *stageReadback
 }
 
 func (e *Engine) confirmsQuoteRevisions() bool {
@@ -97,7 +100,7 @@ func (e *Engine) quoteConfirmationPrompt() string {
 		return ""
 	}
 	text := "\n【二次报价确认规则】" + quoteConfirmationInstructions
-	if priced := e.tools.lastPricedQuote; priced != nil {
+	if priced := e.tools.lastPricedQuote; priced != nil && e.pendingQuoteID() == "" {
 		raw, _ := json.Marshal(priced)
 		text += "\n【上次成功报价，只对应所列保障】" + string(raw)
 	}
@@ -113,12 +116,38 @@ func revisionReply(status, note string, pending *pendingQuoteRevision) string {
 	return string(raw)
 }
 
+// ASR can turn the short request after "when you've calculated it" into
+// unclear words. Do not silently treat that as a delivery instruction.
+// The model can clarify, but it cannot replace a confirmed comparison on
+// that evidence. Explicit changes and independent questions stay separate.
+var unclearStatusTail = regexp.MustCompile(`^(?:请问|那)?(?:你|您)?(?:核算|算)(?:好|完)(?:了|后|以后)?[，, ]*([\p{Han}]{1,2})我[？?。.]?$`)
+
+func (e *Engine) unclearComparisonStatus(turn *Turn) bool {
+	ts := e.tools
+	if turn == nil || turn.questionPrefix != "" || ts.confirmedRevision == "" || ts.quoteTaskSingleRevision {
+		return false
+	}
+	m := unclearStatusTail.FindStringSubmatch(strings.TrimSpace(turn.originalRequest()))
+	if m == nil || strings.ContainsAny(m[1], "选改换调加减删去别停撤消不要按") {
+		return false
+	}
+	task := e.currentQuoteTask()
+	if task == nil || task.ID != ts.quoteTaskID {
+		return false
+	}
+	var scope struct{ Configs []json.RawMessage }
+	return json.Unmarshal(task.Request.Arguments, &scope) == nil && len(scope.Configs) > 0
+}
+
 // Runs on the engine loop before memory mutation or any pricing dispatch.
 // The model interprets contextual consent; this guard binds it to a pending
 // selection, a later caller turn, and unchanged pricing inputs.
 func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provider.ToolCall, string) {
 	if call.Name != "quote_total" || !e.confirmsQuoteRevisions() {
 		return call, ""
+	}
+	if e.unclearComparisonStatus(turn) {
+		return call, revisionReply("information_only", "已有确认的报价对比，来电人后半句不清楚。保留原任务，必要时简短澄清，不新增或确认改动。", nil)
 	}
 	var args struct {
 		Config   map[string]any   `json:"config"`
@@ -335,6 +364,9 @@ func (e *Engine) prepareQuoteRevision(turn *Turn, call provider.ToolCall) (provi
 		return call, revisionReply("unchanged", "调整后的保障与当前已确认方案相同，使用现有有效报价；不要再说正在计算。", nil)
 	}
 	reply := e.stageQuoteRequest(turn, changes, nil, memory)
+	if choice != nil && pending == nil {
+		e.tools.quoteRevision.comparisonSource = e.tools.lastResult
+	}
 	e.tools.quoteRevision.NeedsMedical = openMedical
 	e.tools.quoteRevision.MedicalScope = ""
 	if openMedical {
@@ -436,8 +468,55 @@ func (e *Engine) resolveQuoteRevision(turn *Turn, call provider.ToolCall, action
 	call.Arguments = string(raw)
 	e.tools.quoteRevision = nil
 	e.tools.confirmedRevision = id
+	// A previous topic (e.g. a default quote) may have displaced an old
+	// comparison. A newly confirmed comparison starts a new context even
+	// when ASR split the coverage name and the limits across turns. Reset
+	// here, before pricing, so a later topic change still wins. The result
+	// and caller's final choice must still pass comparedLiabilityOption.
+	if e.requestedLiability.displaced {
+		options := e.liabilityOptions()
+		if liabilityOnlyComparison(pending.Configs, options) || (len(pending.Configs) == 1 && !e.tools.quoteBaseDefault && comparedLiabilityBase(pending.Configs, memory, options) != nil) {
+			e.requestedLiability.displaced = false
+		}
+	}
 	e.log.Info("quote: revision confirmed", "revision", id, "turn", turn.ID, "coverages", len(pending.Config), "variants", len(pending.Configs))
 	return call, ""
+}
+
+// A question about audio quality or a different proposed limit does not
+// discharge the pending revision. Compare the spoken scope before skipping.
+var adjustCoverageQuestion = regexp.MustCompile(`(?:还(?:有|要|需要|想|用)|其他|别的|另外).*(?:改|调整|加|变动|补充)|(?:这样|这样就|这么|这份方案)?(?:可以吗|对吗|确认吗|行吗|是吗|没问题吧)$`)
+var spokenChoiceAmount = regexp.MustCompile(`([0-9一二两三四五六七八九十百千]+万)`)
+
+func confirmsSpokenScope(text string, pending *pendingQuoteRevision) bool {
+	if !strings.HasSuffix(text, "？") && !strings.HasSuffix(text, "?") {
+		return false
+	}
+	normalized := NormalizePhrase(text)
+	if !adjustCoverageQuestion.MatchString(normalized) {
+		return false
+	}
+	// A named liability limit must match every tier under discussion. The
+	// amount in a product description alone is not an acknowledgment.
+	var limits []string
+	for _, config := range append([]map[string]any{pending.Config}, pending.Configs...) {
+		if limit, ok := config["三者险"].(string); ok {
+			limits = append(limits, limit)
+		}
+	}
+	if len(limits) == 0 {
+		return true
+	}
+	if !strings.Contains(normalized, "三者") {
+		return false
+	}
+	for _, m := range spokenChoiceAmount.FindAllString(normalized, -1) {
+		limit := canonicalLiabilityAmount(m)
+		if i := slices.Index(limits, limit); i >= 0 {
+			limits = slices.Delete(limits, i, i+1)
+		}
+	}
+	return len(limits) == 0
 }
 
 // A complete confirmation question can stream before the state-only tool call.
@@ -458,9 +537,13 @@ func (e *Engine) quoteConfirmationAnswered(p *pendingResponse) bool {
 		return false
 	}
 	p.turn.mu.Lock()
-	text := strings.TrimSpace(strings.TrimPrefix(p.turn.Response, p.turn.Opening+p.turn.Readout))
+	played := p.turn.Spoken
+	if played == "" {
+		played = p.turn.Response
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(played, p.turn.Opening+p.turn.Readout))
 	p.turn.mu.Unlock()
-	return strings.ContainsAny(text, "？?") && p.turn.Timings().CompletedNaturally
+	return p.turn.Timings().CompletedNaturally && confirmsSpokenScope(text, pending)
 }
 
 // Keep the current pricing state next to the older readout instructions. A

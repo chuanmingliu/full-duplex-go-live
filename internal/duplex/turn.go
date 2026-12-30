@@ -65,6 +65,10 @@ func (s TurnState) String() string {
 // read through Timings. The identity fields (ID, Revision, Transcript,
 // Generation) are set once at construction and are safe to read directly.
 type Turn struct {
+	// The backend has returned calls which the loop has not yet registered.
+	// A background retry must not replace the caller in that interval.
+	dispatchPending atomic.Bool
+
 	combined         *combinedResume
 	resumePoint      *live.InterruptionContext
 	separateRecovery bool
@@ -87,6 +91,7 @@ type Turn struct {
 	waitingTask string
 	// Loop-owned, set only when this caller request has reached the revision tool.
 	quoteRevisionHandled bool
+	resumedReadout       bool   // user requested the rest of this call’s verified quotation
 	quotePrompt          string // validated readback for this tool continuation only
 
 	// Transcript is the user text this revision was generated from.
@@ -128,6 +133,7 @@ type Turn struct {
 	// quoteDelivery binds playback accounting to the result seen by this turn.
 	quoteDelivery      *quoteDelivery
 	quoteDeliveryEpoch int
+	quoteReceiptAmount string // Immutable after the initial callback starts.
 	quoteClarification bool
 	QuoteResult        bool
 	// Opened is the opener the engine said for this turn at the pause, before
@@ -167,6 +173,23 @@ type Turn struct {
 	completedAt     time.Time
 
 	completedNaturally bool
+}
+
+// A synchronous continuation may have spent most of the response budget
+// waiting for the tool. Use its parent only for scheduling. The metrics
+// keep their original timestamps and the asynchronous result stays separate.
+func (t *Turn) synthesisOrigin() time.Time {
+	if t.QuoteResult {
+		return time.Time{}
+	}
+	ts := t.Timings()
+	if !ts.SpeechEndAt.IsZero() {
+		return ts.SpeechEndAt.Add(-time.Duration(ts.EndSilenceMS) * time.Millisecond)
+	}
+	if o := t.continuationOrigin; !o.speechEndAt.IsZero() {
+		return o.speechEndAt.Add(-time.Duration(o.endSilenceMS) * time.Millisecond)
+	}
+	return time.Time{}
 }
 
 // Timings is a consistent snapshot of a turn's milestones.

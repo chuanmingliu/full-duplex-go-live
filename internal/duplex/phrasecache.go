@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -229,7 +230,17 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 		texts = append(texts, cfg.Duplex.OpenerPhrases...)
 		texts = append(texts, cfg.Duplex.OpenerQuestionPhrases...)
 	}
+	texts = appendToolPhrases(cfg, texts)
+	added, _, err := warmTexts(ctx, cfg, tts, texts, ResolveVoice(cfg, ""), cfg.ClientRate, cfg.Language, log)
+	return added, err
+}
+
+func appendToolPhrases(cfg config.Config, texts []string) []string {
+	revisions := false
 	for _, t := range cfg.Tools {
+		if t.Name == "quote_total" && t.Async && t.Speech == tools.QuoteSpeechName {
+			revisions = true
+		}
 		if t.Ack != "" {
 			texts = append(texts, segmentWhole(cfg, t.Ack)...)
 		}
@@ -237,8 +248,18 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 			texts = append(texts, segmentWhole(cfg, t.ResultOpening)...)
 		}
 	}
-	added, _, err := warmTexts(ctx, cfg, tts, texts, ResolveVoice(cfg, ""), cfg.ClientRate, cfg.Language, log)
-	return added, err
+	// confirmationTool clears the initial Ack on a confirmed revision.
+	// The session loads panel settings and decides whether to use a receipt.
+	if revisions && cfg.ToolsMemory && cfg.ToolsBaseURL != "" && cfg.Duplex.QuoteInterruptionRecovery {
+		for _, receipt := range []string{comparisonReceipt, multipleEditReceipt} {
+			for _, part := range segmentWhole(cfg, receipt) {
+				if !slices.Contains(texts, part) {
+					texts = append(texts, part)
+				}
+			}
+		}
+	}
+	return texts
 }
 
 // WarmTexts synthesizes short phrases exactly as given into the shared cache

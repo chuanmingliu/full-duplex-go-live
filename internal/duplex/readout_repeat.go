@@ -19,6 +19,67 @@ type readoutRepeatFilter struct {
 	done         bool
 	resuming     bool
 	groupedTotal string
+	played       playedPrefix
+}
+
+// The preceding turn normally answers the interruption. The completed
+// clauses of the earlier answer are a separate source of exact repeats.
+// Match through punctuation byte-for-byte, including signs, percentages
+// and decimal separators. A shared subject is not proof of an echo.
+type playedPrefix struct {
+	clauses []string
+	pending string
+}
+
+func completedClauses(heard string) playedPrefix {
+	var p playedPrefix
+	start := 0
+	for i, r := range heard {
+		if !strings.ContainsRune("，；。;,.", r) {
+			continue
+		}
+		if (r == ',' || r == '.') && i > 0 && heard[i-1] >= '0' && heard[i-1] <= '9' {
+			continue
+		}
+		end := i + utf8.RuneLen(r)
+		part := strings.TrimSpace(heard[start:end])
+		if utf8.RuneCountInString(part) >= 7 && !progressClause.MatchString(part) {
+			p.clauses = append(p.clauses, part)
+		}
+		start = end
+	}
+	return p
+}
+
+func (p *playedPrefix) push(text string, final bool) string {
+	if len(p.clauses) == 0 {
+		return text
+	}
+	text = p.pending + text
+	p.pending = ""
+	for len(p.clauses) > 0 {
+		value := strings.TrimLeftFunc(text, unicode.IsSpace)
+		previous := len(p.clauses)
+		for i, clause := range p.clauses {
+			if rest, ok := strings.CutPrefix(value, clause); ok {
+				text, p.clauses = rest, p.clauses[i+1:]
+				break
+			}
+			if !final && strings.HasPrefix(clause, value) {
+				p.pending = text
+				return ""
+			}
+		}
+		if len(p.clauses) == previous {
+			p.clauses = nil
+		}
+	}
+	return text
+}
+
+func stripPlayedClauses(heard, text string) string {
+	p := completedClauses(heard)
+	return p.push(text, true)
 }
 
 func (t *Turn) readoutFilter() readoutRepeatFilter {
@@ -69,6 +130,10 @@ func newReadoutRepeatFilter(readout string) readoutRepeatFilter {
 }
 
 func (f *readoutRepeatFilter) Push(text string) string {
+	return f.played.push(f.matchReadout(text), false)
+}
+
+func (f *readoutRepeatFilter) matchReadout(text string) string {
 	if f.done {
 		return text
 	}
@@ -86,7 +151,7 @@ func (f *readoutRepeatFilter) Push(text string) string {
 			// An announcement can also arrive one token at a time. The
 			// replacement filter has no alternatives, so this retries once.
 			*f = newReadoutRepeatFilter("报价出来了，" + total)
-			return f.Push(value)
+			return f.matchReadout(value)
 		}
 		return value
 	}
@@ -112,6 +177,10 @@ func (f *readoutRepeatFilter) Push(text string) string {
 // Flush preserves an unfinished match at normal EOF or provider failure. The
 // caller must not flush after cancellation or when this turn becomes stale.
 func (f *readoutRepeatFilter) Flush() string {
+	return f.played.push(f.finishReadout(), true)
+}
+
+func (f *readoutRepeatFilter) finishReadout() string {
 	if f.done {
 		return ""
 	}

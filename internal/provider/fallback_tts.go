@@ -28,9 +28,9 @@ import (
 // later segment of an answer gets three times the wait, as the same-vendor
 // hedge gives it: it is synthesized under cover of audio already playing.
 //
-// Primary's own hedging (HedgeTTSPool) is inside it and unchanged: by the time
-// this asks the second vendor, primary has already asked both of its
-// connections. The second vendor's session is opened with the primary's and
+// The engine can shorten this head start for a late first segment. This
+// leaves the primary's own hedge admission and account budgets intact.
+// The second vendor's session is opened with the primary's and
 // kept for the call; a session that cannot be opened on it is a session
 // without the fallback, not a failed one. The sample rate is primary's; the
 // second vendor is opened at the same rate.
@@ -93,12 +93,13 @@ type fallbackStream struct {
 	ctx  context.Context
 	opts TTSOptions
 
-	mu      sync.Mutex
-	primary TTSStream
-	second  TTSStream
-	busy    bool // the second vendor is still on a segment it lost
-	opening bool
-	closed  bool
+	mu          sync.Mutex
+	primary     TTSStream
+	second      TTSStream
+	busy        bool // the second vendor is still on a segment it lost
+	opening     bool
+	openingDone chan struct{}
+	closed      bool
 	// spoke counts segments the second vendor spoke, for the log at close.
 	asked, spoke int
 }
@@ -110,12 +111,16 @@ func (s *fallbackStream) openSecond() {
 		return
 	}
 	s.opening = true
+	done := make(chan struct{})
+	s.openingDone = done
 	s.mu.Unlock()
 	go func() {
 		st, err := s.tts.second.Open(s.ctx, s.opts)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.opening = false
+		s.openingDone = nil
+		defer close(done)
 		if err != nil || s.closed {
 			if err != nil {
 				s.tts.log.Warn("tts fallback: the second vendor could not be opened; this session has no fallback",
@@ -183,15 +188,26 @@ func (s *fallbackStream) takeSecond() TTSStream {
 	return s.second
 }
 
+type fallbackByKey struct{}
+
+// WithFallbackBy bounds the head start given to the primary for urgent
+// speech. It never expires the synthesis or cancels an answer in flight.
+func WithFallbackBy(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, fallbackByKey{}, at)
+}
+
 func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TTSChunk, error) {
 	wait := s.tts.wait
 	if !IsUrgent(ctx) {
 		wait *= laterSegmentPatience
+	} else if at, ok := ctx.Value(fallbackByKey{}).(time.Time); ok && !at.IsZero() {
+		wait = max(0, min(wait, time.Until(at)))
 	}
 	s.mu.Lock()
 	hasSecond := s.second != nil && !s.busy
+	opening := s.openingDone
 	s.mu.Unlock()
-	if !hasSecond {
+	if !hasSecond && opening == nil {
 		// No second vendor this segment (none yet, or it is still on a
 		// segment it lost): the primary alone, as before.
 		s.openSecond()
@@ -276,6 +292,24 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 				s.release()
 			}()
 		}
+		// The first segment can arrive before the second connection opens.
+		// Only a failed primary waits for the dial already in flight. A
+		// successful first chunk always wins immediately. No retry after PCM.
+		onFailure := func() {
+			if !asked && opening != nil {
+				select {
+				case <-opening:
+				case <-ctx.Done():
+					return
+				case <-time.After(350 * time.Millisecond):
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
+			ask("the primary failed the segment")
+		}
 		var pErr error
 		for {
 			select {
@@ -290,7 +324,11 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 				if st.err != nil {
 					pcancel()
 					pErr = st.err
-					ask("the primary failed the segment")
+					onFailure()
+					if ctx.Err() != nil {
+						finish()
+						return
+					}
 					if second == nil {
 						select {
 						case out <- TTSChunk{Err: pErr}:
@@ -345,7 +383,11 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 					pErr = c.Err
 					stopPrimary()
 					if second == nil {
-						ask("the primary failed the segment")
+						onFailure()
+						if ctx.Err() != nil {
+							finish()
+							return
+						}
 						if second == nil {
 							pcancel()
 							select {
