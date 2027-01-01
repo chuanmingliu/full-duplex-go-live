@@ -1228,6 +1228,9 @@ func (e *Engine) speculateAtClose() {
 }
 
 func (e *Engine) startSpeculativeTurn(text string) {
+	if e.managesObligations() && busyDismissal(text) {
+		return
+	}
 	if e.danglingLead(text) || e.openingProtected() || e.openingInput != nil {
 		return
 	}
@@ -1333,6 +1336,30 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 	}
 	text, consumed := e.acceptCallerCue(run, text)
 	if consumed {
+		return
+	}
+	// Let the primary turn own the farewell. Retire stale speech before the
+	// caller can interrupt the goodbye itself. No speculative text gets here.
+	if e.managesObligations() && !e.hangingUp() && busyDismissal(text) {
+		e.abandonSpeculation("confirmed busy caller")
+		e.stopListener("busy_caller")
+		e.discardFiller("busy_caller")
+		turn := e.beginCallerTurn(text, false)
+		turn.MarkTranscriptFinal()
+		turn.busyClose = true
+		turn.ackOnly = true
+		turn.interruption = nil
+		if e.hold != nil {
+			e.hold.interruption = nil
+		}
+		e.retirePendingSpeech(turn)
+		if e.tools != nil {
+			// Abandon unconfirmed edits, never the last confirmed plan.
+			e.tools.quoteRevision = nil
+			e.tools.unresolvedQuoteRequests = nil
+		}
+		e.commitTurn(turn)
+		e.beginGeneration(turn, "final_transcript", true)
 		return
 	}
 	if e.handleExplicitQuote(text) {
@@ -1454,6 +1481,9 @@ func (e *Engine) commitTurn(turn *Turn) {
 	if e.awaitingReply && !turn.Scripted && e.tracker != nil && e.tracker.IsCurrent(turn) && strings.TrimSpace(turn.Transcript) != "" {
 		turn.repliedToQuestion = e.awaitingReply
 		e.awaitingReply = false
+	}
+	if !turn.Speculative {
+		turn.clarifyAfterClose = needsClarificationAfterClose(e.lastCommitted, turn)
 	}
 	e.lastCommitted = turn
 }

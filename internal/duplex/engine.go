@@ -2301,6 +2301,10 @@ func (e *Engine) expireHold() {
 		e.releaseHold("transcript; the labels did not say otherwise")
 		return
 	}
+	if e.sustainedCallerBarge() {
+		e.releaseHold("sustained caller speech while waiting for recognition")
+		return
+	}
 	if time.Now().Before(e.hold.until) {
 		return
 	}

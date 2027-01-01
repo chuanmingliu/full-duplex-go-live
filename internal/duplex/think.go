@@ -206,7 +206,7 @@ func (e *Engine) beginGeneration(turn *Turn, reason string, spoken bool) {
 		e.ensureUserRecorded(prev)
 	}
 
-	if turn.Transcript != "" && !turn.Scripted {
+	if turn.Transcript != "" && !turn.Scripted && !turn.busyClose {
 		e.planOpener(turn)
 		if turn.Opened == "" {
 			e.prepareTalkerOpener(turn.Transcript)
@@ -286,6 +286,16 @@ func (e *Engine) hintSpeculation(turn *Turn, id, target string) {
 	})
 }
 
+func (e *Engine) directPhoneReply(turn *Turn) string {
+	if turn.busyClose {
+		return "好的，您先忙。"
+	}
+	if turn.clarifyAfterClose || needsClarificationAfterClose(e.lastCommitted, turn) {
+		return "您刚才想问什么？"
+	}
+	return e.directQuoteReply(turn)
+}
+
 func (e *Engine) startBackend(turn *Turn, reason string) {
 	if e.deps.LLM == nil {
 		return
@@ -293,7 +303,7 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	front := e.clientAuto()
 	e.respSeq++
 	job := backendJob{
-		directReply:  e.directQuoteReply(turn),
+		directReply:  e.directPhoneReply(turn),
 		phoneFilter:  newPhoneReply(!front && e.quoteConversation() && blockChannelPitch(turn.originalRequest()), turn.originalRequest()),
 		turn:         turn,
 		request:      e.currentRequest(turn),

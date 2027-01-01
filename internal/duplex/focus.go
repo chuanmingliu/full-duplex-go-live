@@ -418,6 +418,32 @@ func callerSpeaksOver(a focus.Attribution) bool {
 	return primaryMS >= 400 || (primaryMS >= 160 && a.Primary >= a.Others)
 }
 
+// Do not make a sustained, identified caller wait for the next ASR
+// connection. A short acknowledgment alone or an unlabelled sound is
+// insufficient. Keep the existing echo and other-speaker vetoes.
+func (e *Engine) sustainedCallerBarge() bool {
+	h, cur, fs := e.hold, e.asrRun, e.focus
+	if h == nil || !h.bargeIn || h.kept || h.words || !e.userOpen || e.ignoring() ||
+		fs == nil || !e.focusActs() || e.focusBargeInWait() == 0 || cur == nil || cur.raw != "" ||
+		e.vad.VoicedRunMS() < 100 || e.vad.ActiveMS() < 480 {
+		return false
+	}
+	if cur.continuation {
+		// ASR may render the same interjection as "啊？" or "啊，行。".
+		// Use fresh voiced input since the pause, not punctuation.
+		if cur.prefix == "" || e.vad.ActiveMS()-cur.activeAtOpen < 140 {
+			return false
+		}
+	} else if cur.lastText != "" || e.vad.VoicedRunMS() < 240 {
+		return false
+	}
+	return confirmedLongBarge(fs.tracker.AttributeOver(e.utterStartMS, e.inputMS.Load()))
+}
+
+func confirmedLongBarge(a focus.Attribution) bool {
+	return a.Known && a.Coverage >= 0.65 && a.PrimaryMS >= 400 && a.Primary >= 0.65 && a.Primary > a.Others
+}
+
 func (e *Engine) judgeBargeInFocus(text string) bargeInVerdict {
 	h, fs := e.hold, e.focus
 	if h == nil || fs == nil || e.focusBargeInWait() == 0 {

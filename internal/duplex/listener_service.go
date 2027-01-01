@@ -81,6 +81,10 @@ func (e *Engine) listenerUnavailable(c *listenerCandidate) string {
 	if e.asrRun == nil || !strings.HasPrefix(NormalizePhrase(pauseWords(e.asrRun)), c.hypothesis) {
 		return "transcript_revised"
 	}
+	// An acknowledgment must never sign off on the caller's behalf.
+	if closingReply.MatchString(NormalizePhrase(c.text)) || busyDismissal(pauseWords(e.asrRun)) {
+		return "main_reply"
+	}
 	if !c.released && time.Now().After(c.expires) {
 		return "expired"
 	}
@@ -106,7 +110,7 @@ func (e *Engine) prepareListener() {
 		return
 	}
 	words := strings.TrimSpace(pauseWords(e.asrRun))
-	if utf8.RuneCountInString(words) < 4 {
+	if utf8.RuneCountInString(words) < 4 || busyDismissal(words) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)

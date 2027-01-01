@@ -65,6 +65,8 @@ func (s TurnState) String() string {
 // read through Timings. The identity fields (ID, Revision, Transcript,
 // Generation) are set once at construction and are safe to read directly.
 type Turn struct {
+	busyClose         bool // confirmed end to the caller's previous request
+	clarifyAfterClose bool
 	repliedToQuestion bool // engine loop only, restore the wait if speaker attribution vetoes this reply
 	// The backend has returned calls which the loop has not yet registered.
 	// A background retry must not replace the caller in that interval.

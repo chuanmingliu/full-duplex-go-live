@@ -13,6 +13,38 @@ var callerStillEngaged = regexp.MustCompile(`不忙|没在忙|忙完|别挂|不�
 	`先(?:说|讲|报)(?:价格|一下|结论|结果|保费|总价)|先问|告诉我|多少|怎么|什么|吗|别急|notbusy|dontgo|donthangup|wait|holdon|continue`)
 var closingReply = regexp.MustCompile(`(?:不再?(?:打扰|耽误)[您你]?了|[您你]先忙|再见|拜拜|(?:回头|改天|下次|有空|晚点)再(?:聊|联系)[您你]?|goodbye|bye|illletyougo)(?:啊|哦|啦|吧|哈)?$`)
 
+// Only an unambiguous final can abandon prior work. Ignore ASR question
+// punctuation on a leading interjection, never on the actual request.
+var busyLead = regexp.MustCompile(`^(?:[啊哎嗯喂诶呀哦唉]+[，,？?。！! ]*)+`)
+var busyFarewell = regexp.MustCompile(`^(?:行|好的?|不好意思|那个|算了)*(?:(?:我)?(?:这会儿?|现在|这边|今天)?(?:我)?(?:正|有点|在|比较|还在)?忙(?:着|呢|啊)?)+(?:(?:等会儿?|一会儿?|回头|下次|晚点|改天|有空)?再(?:跟[您你]|和[您你])?(?:说|聊|讲|联系)|先这样|先挂了|不说了|先不聊了|再见|拜拜)?(?:吧|好[了的]?|啊|了|哈)*$`)
+
+func busyDismissal(text string) bool {
+	body := busyLead.ReplaceAllString(strings.TrimSpace(text), "")
+	if strings.ContainsAny(body, "?？") {
+		return false
+	}
+	return busyFarewell.MatchString(NormalizePhrase(body))
+}
+
+// A caller returning immediately after a sign-off may only repeat a
+// fragment to regain the floor. Ask once for a complete question. Do not
+// interpret this as consent, or guess from the superseded conversation.
+var repeatedLead = regexp.MustCompile(`^[哎诶喂啊嗯]+([\p{Han}]{4,8})$`)
+var actionableFragment = regexp.MustCompile(`别|不|再见|好|忙|停|等|问|说|报|算|改|加|买|要|继续|可以|取消|确定|多少|什么|如何|怎么|[吗呢么万千百元]`)
+
+func needsClarificationAfterClose(previous, turn *Turn) bool {
+	if previous == nil || !previous.busyClose || turn.Scripted || turn.interruption != nil ||
+		strings.ContainsAny(turn.Transcript, "?？") {
+		return false
+	}
+	m := repeatedLead.FindStringSubmatch(NormalizePhrase(turn.Transcript))
+	if m == nil || actionableFragment.MatchString(m[1]) {
+		return false
+	}
+	r := []rune(m[1])
+	return len(r)%2 == 0 && string(r[:len(r)/2]) == string(r[len(r)/2:])
+}
+
 func acceptedClose(turn *Turn, spoken string) bool {
 	if !turn.Committed() || turn.Scripted || turn.Transcript == "" || !closingReply.MatchString(NormalizePhrase(spoken)) {
 		return false
@@ -50,6 +82,10 @@ func (e *Engine) retireAfterClose(turn *Turn, spoken string) {
 	if !acceptedClose(turn, spoken) {
 		return
 	}
+	e.retirePendingSpeech(turn)
+}
+
+func (e *Engine) retirePendingSpeech(turn *Turn) {
 	e.log.Info("turn: retiring pending speech after accepted close", "turn", turn.ID, "depth", len(e.obligations.stack))
 	e.obligations.stack = nil
 	e.pendingInterruption = nil
