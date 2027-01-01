@@ -333,6 +333,9 @@ func (e *Engine) vetoTurn(turn *Turn) {
 	}
 	e.recordedUser[turn.ID] = true
 	if e.lastCommitted == turn {
+		if turn.repliedToQuestion {
+			e.awaitingReply = true
+		}
 		if e.pendingInterruption == nil {
 			e.pendingInterruption = turn.interruption
 		}

@@ -15,6 +15,7 @@ type silenceReactionState struct {
 	attempts     int
 	waitMS       int
 	lastTemplate string
+	lastTurnID   string
 	reminded     bool // call-wide, independent of the per-pause round counter
 }
 
@@ -62,7 +63,11 @@ func (e *Engine) maybeSilenceReaction(now time.Time) {
 		return
 	}
 	// Do not speak before an answered call has had its greeting or caller.
-	if e.muted || e.eventResponse != nil || (ts.lastCallerAt.IsZero() && ts.lastQuietAt.IsZero()) || e.silenceReactionBusy() {
+	// A question reserves the pause for the caller. Only a configured
+	// reminder sequence may advance to its own next timed round.
+	current := e.tracker.Current()
+	waiting := e.awaitingReply && (current == nil || current.ID != s.lastTurnID)
+	if waiting || e.muted || e.eventResponse != nil || (ts.lastCallerAt.IsZero() && ts.lastQuietAt.IsZero()) || e.silenceReactionBusy() {
 		s.due = time.Time{}
 		return
 	}
@@ -87,6 +92,7 @@ func (e *Engine) maybeSilenceReaction(now time.Time) {
 	// Already on the loop: do not post an unchecked Say that could run after
 	// new caller input or a task delivery has acquired the floor.
 	e.sayOnLoop(round.Templates[index])
+	s.lastTurnID = e.tracker.Current().ID
 }
 
 // Ordered rounds have disjoint pools. Legacy pools avoid immediate repetition

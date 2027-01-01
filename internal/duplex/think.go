@@ -93,6 +93,7 @@ type backendJob struct {
 	directReply  string
 	phoneFilter  phoneReply
 	quoteSpeech  *quoteSpeechGuard
+	holdProposal bool
 	request      string // newest caller input, captured on the loop for skill selection
 	turn         *Turn
 	delegationID string
@@ -308,6 +309,11 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 	job.phoneFilter.readHistory(e.history)
 	if !front {
 		job.quoteSpeech = e.newQuoteSpeechGuard(turn)
+		// A model can preface a state-changing call with an unverified
+		// question. A cut quote needs a single authoritative readback.
+		job.holdProposal = e.confirmsQuoteRevisions() && turn.interruption != nil &&
+			turn.Transcript != "" && !turn.Scripted && !turn.QuoteResult &&
+			(proposedLimit.MatchString(strings.TrimSpace(turn.Transcript)) || liabilityLimit(turn.Transcript) != "")
 	}
 	if job.directReply == "" && !front && job.phoneFilter.enabled && turn.waitingTask == "" && turn.waitingAnswerFor == nil &&
 		turn.resumePoint == nil && turn.combined == nil && !turn.QuoteResult &&
@@ -316,7 +322,17 @@ func (e *Engine) startBackend(turn *Turn, reason string) {
 		// queue owns the interrupted explanation. Never take over a turn
 		// that still has to produce the recovery in the same response.
 		standalone := turn.interruption == nil && !e.obligations.pending()
-		if standalone && job.phoneFilter.purchase {
+		if standalone {
+			job.directReply = e.currentChoiceReply(turn)
+		}
+		if job.directReply != "" {
+			turn.ackOnly = true
+		} else if standalone && e.questionLead(turn) {
+			turn.ackOnly = true
+			job.directReply = "您说。"
+		} else if standalone && e.heardQuoteReceipt(turn.Transcript) {
+			job.directReply = "好的。"
+		} else if standalone && job.phoneFilter.purchase {
 			job.directReply = job.phoneFilter.procedureReply(turn.Transcript)
 		} else if standalone || turn.separateRecovery {
 			job.directReply = job.phoneFilter.reportingSteps(turn.Transcript)
@@ -686,7 +702,17 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	guard := e.streamingGuard.Stream()
 	filter := job.phoneFilter
+	limitQuestions := e.opts.Cfg.Duplex.InterruptionRecovery && !job.front && !e.clientMode()
+	asked := false
 	emitText := func(text string) {
+		// Keep listening for usage and tool events, but never append a
+		// post-question guess to speech, history or a recovery checkpoint.
+		if asked {
+			return
+		}
+		if limitQuestions {
+			text, asked = replyThroughQuestion(full.String()[fixedBytes:], text)
+		}
 		if text == "" {
 			return
 		}
@@ -706,7 +732,15 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 			pipe.Push(text)
 		}
 	}
-	pushText := func(text string) { emitText(job.quoteSpeech.push(filter.push(text, false), false)) }
+	var proposal strings.Builder
+	emitOrHold := func(text string) {
+		if job.holdProposal {
+			proposal.WriteString(text)
+			return
+		}
+		emitText(text)
+	}
+	pushText := func(text string) { emitOrHold(job.quoteSpeech.push(filter.push(text, false), false)) }
 	var calls []provider.ToolCall
 	var usage provider.TokenUsage
 	started := time.Now()
@@ -767,7 +801,10 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 
 	if turn.combined != nil {
 		text := turn.combinedText(combined.String())
-		if failed || text == "" || !job.quoteSpeech.safeCombined(text) {
+		// A combined answer must have one declarative clause per
+		// checkpoint. Retry individually rather than truncate a clause.
+		_, asks := replyThroughQuestion("", text)
+		if failed || text == "" || (limitQuestions && asks) || !job.quoteSpeech.safeCombined(text) {
 			e.log.Warn("turn: invalid combined continuation, retrying separately", "turn", turn.ID)
 			e.post(func() { e.settleCombined(turn, "", false) })
 		} else {
@@ -778,10 +815,20 @@ func (e *Engine) runBackend(ctx context.Context, cancel context.CancelFunc, job 
 	if !failed {
 		pushText(guard.Flush())
 	}
-	if !failed && len(calls) == 0 && e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
+	if !asked && !failed && len(calls) == 0 && e.opts.Cfg.Duplex.QuoteInterruptionRecovery {
 		pushText(e.finishQuoteClarification(ctx, turn, full.String()))
 	}
-	emitText(job.quoteSpeech.push(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""), true))
+	emitOrHold(job.quoteSpeech.push(filter.finish(turn.originalRequest(), !failed && len(calls) == 0 && fixedBytes == 0 && turn.Transcript != ""), true))
+	if job.holdProposal {
+		s := strings.TrimSpace(proposal.String())
+		if limitQuestions {
+			s, _ = replyThroughQuestion("", s)
+		}
+		// Don't swallow an actual explanation or an unrelated tool answer.
+		if failed || len(calls) != 1 || calls[0].Name != "quote_total" || !singleProposalQuestion(s) {
+			emitText(proposal.String())
+		}
+	}
 	text := full.String()
 	if turn.combined != nil {
 		pipe.pushCombined(text[fixedBytes:])
@@ -1146,7 +1193,7 @@ func (e *Engine) sayAck(p *pendingResponse) {
 		e.maybeDeliver()
 		return
 	}
-	if e.hangingUp() {
+	if e.hangingUp() || e.deferredSpeechBlocked() {
 		return
 	}
 	if e.userOpen || e.awaitingFinal() || e.assistantHasFloor() || e.waitingForCallerCue() || e.hasWaitingAnswer() {
@@ -1160,6 +1207,10 @@ func (e *Engine) sayAck(p *pendingResponse) {
 			return
 		}
 		e.log.Info("tools: the task finished while its ack waited for the floor; not saying it", "task", p.scriptedTask)
+		return
+	}
+	if e.submissionAlreadyAnnounced(p) {
+		e.log.Info("tools: submission already announced by calling turn", "turn", p.turn.ID, "task", p.scriptedTask)
 		return
 	}
 	if p.generatedAck {
@@ -1404,11 +1455,20 @@ func (e *Engine) currentFunctionResult() bool {
 // and a free floor: a function result to read back, then something an
 // application asked to have said.
 func (e *Engine) drainDeferred() {
-	// Let an accepted farewell retire stale work before taking the floor.
-	if e.closeReceiptPending() || e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
+	// A confirmation may already have played in the calling turn. Record
+	// its synchronous receipt without speaking or releasing the wait.
+	if e.awaitingReply && e.currentFunctionResult() && e.quoteConfirmationAnswered(e.continuations[0]) {
+		p := e.continuations[0]
+		e.continuations[0] = nil
+		e.continuations = e.continuations[1:]
+		e.recordContinuation(p)
+	}
+	if e.simFloor.held || e.simFloor.last != nil || e.simFloor.active() {
 		return
 	}
-	if e.drainOpeningInput() {
+	// A caller who answered during the protected greeting already has
+	// the floor. Commit that input before deciding whether to wait.
+	if e.drainOpeningInput() || e.deferredSpeechBlocked() {
 		return
 	}
 	if e.hasWaitingAnswer() {

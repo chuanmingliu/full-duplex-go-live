@@ -21,10 +21,14 @@ func acceptedClose(turn *Turn, spoken string) bool {
 	return callerLeaving.MatchString(caller) && !callerStillEngaged.MatchString(caller) && !strings.ContainsAny(turn.Transcript, "?？")
 }
 
-// A wake can overtake the player's completion on the engine loop. Only a
-// farewell about to retire old work must hold the floor until its receipt.
-// Ordinary waiting answers and cuts release the next callback immediately.
-func (e *Engine) closeReceiptPending() bool {
+// A wake can overtake a completion on the engine loop. Reserve the floor
+// before a question or farewell receipt has been processed, too. A reply
+// is not a caller pause cue: recognition, endpointing and silence rules
+// must remain active, including for a short yes or no.
+func (e *Engine) deferredSpeechBlocked() bool {
+	if e.awaitingReply {
+		return true
+	}
 	e.playbackMu.Lock()
 	defer e.playbackMu.Unlock()
 	for _, receipt := range e.playbackPending {
@@ -32,7 +36,7 @@ func (e *Engine) closeReceiptPending() bool {
 		if receipt.truncated || r.TotalMS == 0 {
 			continue
 		}
-		if turn := r.validTurn(); turn != nil && e.tracker.IsCurrent(turn) && acceptedClose(turn, r.SpokenText) {
+		if turn := r.validTurn(); turn != nil && e.tracker.IsCurrent(turn) && (acceptedClose(turn, r.SpokenText) || e.asksForReply(turn, r.SpokenText)) {
 			return true
 		}
 	}

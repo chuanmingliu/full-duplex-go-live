@@ -15,7 +15,7 @@ func TestAdditionalQuoteVariantReadback(t *testing.T) {
 	for _, tc := range []struct {
 		text, args, want string
 	}{
-		{request, variant, "您想再看三者险400万的方案，还有其他保障要调整吗？"},
+		{request, variant, "您想再看三者险400万的方案，其他不变，对吗？"},
 		{"那100万的也算一下。", `{"configs":[{"三者险":"100万"}]}`, "您想再看三者险100万的方案，还有其他保障要调整吗？"},
 		{request, `{"configs":[{"三者险":"300万"}]}`, ""},
 		{request, `{"configs":[{"三者险":"400万","车损险":false}]}`, ""},

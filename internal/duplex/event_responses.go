@@ -66,7 +66,7 @@ func (e *Engine) maybeEventResponse() {
 		e.eventResponse = nil
 		return
 	}
-	if e.muted || (e.tools.lastCallerAt.IsZero() && e.tools.lastQuietAt.IsZero()) || e.silenceReactionBusy() {
+	if e.awaitingReply || e.muted || (e.tools.lastCallerAt.IsZero() && e.tools.lastQuietAt.IsZero()) || e.silenceReactionBusy() {
 		return
 	}
 	// Consume before speech starts. A retry or interruption cannot repeat it.

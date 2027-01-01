@@ -153,6 +153,9 @@ func (e *Engine) retireRepeatedTotals() {
 
 func (e *Engine) repeatPriceReply(turn *Turn) string {
 	id := e.repeatedTotalTask(turn.originalRequest())
+	if id == "" && turn.interruption == nil && turn.questionPrefix == "" && e.awaitingPricePermission(turn.Transcript) {
+		id = e.tools.quoteTaskID
+	}
 	if id == "" && quoteWaitAck.MatchString(NormalizePhrase(turn.originalRequest())) {
 		id = e.quoteWaitTask(turn.originalRequest())
 	}

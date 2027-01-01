@@ -197,6 +197,16 @@ func segmentWhole(cfg config.Config, text string) []string {
 
 var listenerPhrases = []string{"嗯嗯", "明白", "我在听", "嗯，您说", "嗯，你说", "嗯嗯，我在听"}
 
+// Only these fixed, non-personal receipts may exceed the phrase learning
+// limit. Keep warming and playback on the same allowlist.
+var fixedQuoteReceipts = [...]string{
+	initialPriceReceipt, comparisonReceipt, singleVariantReceipt, multipleEditReceipt, singleEditReceipt,
+}
+
+func fixedQuoteReceipt(text string) bool {
+	return slices.Contains(fixedQuoteReceipts[:], text)
+}
+
 // WarmPhrases synthesizes the server's fixed phrases into the shared cache, for
 // the default voice at the default client rate, and returns how many it added.
 //
@@ -214,6 +224,9 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 	if cfg.Greeting != "" {
 		texts = append(texts, segmentWhole(cfg, cfg.Greeting)...)
 	}
+	// Keep the greeting first. A live call suspends paced warming, so load
+	// the tool scripts and receipts before optional listener and opener variants.
+	texts = appendToolPhrases(cfg, texts)
 	if cfg.Duplex.Backchannel {
 		texts = append(texts, cfg.Duplex.BackchannelPhrases...)
 	}
@@ -230,7 +243,6 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 		texts = append(texts, cfg.Duplex.OpenerPhrases...)
 		texts = append(texts, cfg.Duplex.OpenerQuestionPhrases...)
 	}
-	texts = appendToolPhrases(cfg, texts)
 	added, _, err := warmTexts(ctx, cfg, tts, texts, ResolveVoice(cfg, ""), cfg.ClientRate, cfg.Language, log)
 	return added, err
 }
@@ -251,7 +263,7 @@ func appendToolPhrases(cfg config.Config, texts []string) []string {
 	// confirmationTool clears the initial Ack on a confirmed revision.
 	// The session loads panel settings and decides whether to use a receipt.
 	if revisions && cfg.ToolsMemory && cfg.ToolsBaseURL != "" && cfg.Duplex.QuoteInterruptionRecovery {
-		for _, receipt := range []string{comparisonReceipt, multipleEditReceipt} {
+		for _, receipt := range fixedQuoteReceipts {
 			for _, part := range segmentWhole(cfg, receipt) {
 				if !slices.Contains(texts, part) {
 					texts = append(texts, part)

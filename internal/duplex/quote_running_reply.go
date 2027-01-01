@@ -24,9 +24,13 @@ var reportPriceOnly = regexp.MustCompile(`^(?:嗯|好|好的|那|行|可以)*(?:
 // This is a description of an existing task, never a pricing trigger.
 var defaultQuoteOnly = regexp.MustCompile(`^(?:我确认一下|我再确认一下)?(?:好(?:的|吧|嘞)?|嗯|那|行|先|请|就|帮我|给我|麻烦|你|您)*(?:按|用)(?:这个|这份)?(?:默认|原来|当前|基础|认)方案(?:(?:帮我|给我|先|直接)?(?:报|算|查)(?:一下|下|个)?(?:总价|保费|价格|价))?(?:吧|啊)?$`)
 
-const singleVariantReceipt = "我在核算这个方案的保费。"
-const comparisonReceipt = "我在分别核算这几档的保费。"
-const multipleEditReceipt = "我把刚才确认的几项一起算进去。"
+const (
+	initialPriceReceipt  = "我正在核算这份方案的总保费。"
+	singleEditReceipt    = "我在按调整后的方案重新核价。"
+	singleVariantReceipt = "我在核算这个方案的保费。"
+	comparisonReceipt    = "我在分别核算这几档的保费。"
+	multipleEditReceipt  = "我把刚才确认的几项一起算进去。"
+)
 
 // A caller can count the current plan alongside the submitted alternatives.
 // Match the number against the distinct, priced limits in the task snapshot.
@@ -75,10 +79,31 @@ func (e *Engine) matchesRunningComparison(p *pendingResponse, text string, confi
 // the task after the timer before committing any speech. Configured scripts,
 // mixed requests and model-generated explanations keep their normal grace.
 func (e *Engine) quoteAckGrace(p *pendingResponse) time.Duration {
-	if e.runningQuoteReply(p) != "" {
-		return 80 * time.Millisecond
+	reply := e.runningQuoteReply(p)
+	if reply == "" {
+		return ackGrace
 	}
-	return ackGrace
+	const grace = 80 * time.Millisecond
+	start := p.turn.synthesisOrigin()
+	if !fixedQuoteReceipt(reply) || start.IsZero() {
+		return grace
+	}
+	if e.opts.Cfg.Duplex.PhraseCache {
+		if _, hit := Phrases().Get(e.phraseKey(reply)); hit {
+			return grace
+		}
+	}
+	return coldReceiptGrace(time.Since(start))
+}
+
+// Only a submitted task with a fixed, uncached receipt can take this path.
+// Reserve 300 ms for synthesis. Keep at least one audio frame for an
+// immediate cache hit. sayAck still checks readiness and floor ownership.
+// The actual quote task, VAD endpoint and latency origin never change.
+func coldReceiptGrace(elapsed time.Duration) time.Duration {
+	const target = 1200 * time.Millisecond
+	const synthesis = 300 * time.Millisecond
+	return max(20*time.Millisecond, min(80*time.Millisecond, target-synthesis-elapsed))
 }
 
 // When an edit interrupts another answer, a brief receipt for a confirmed
@@ -142,7 +167,7 @@ func (e *Engine) runningQuoteReply(p *pendingResponse) string {
 	// handoff, and never describe an unconfirmed revision as running.
 	if !e.hasQuotedSelection() && p.calls[0].Arguments == "{}" &&
 		(initialPriceRequest.MatchString(text) || defaultQuoteOnly.MatchString(text)) {
-		return "我正在核算这份方案的总保费。"
+		return initialPriceReceipt
 	}
 	if !confirmedQuoteCall(p.calls[0]) || strings.ContainsAny(t.Transcript, "?？") ||
 		t.resumePoint != nil || t.combined != nil || t.waitingAnswerFor != nil || t.waitingTask != "" {
@@ -167,7 +192,7 @@ func (e *Engine) runningQuoteReply(p *pendingResponse) string {
 	case len(args.Config) > 1:
 		return multipleEditReceipt
 	case len(args.Config) == 1:
-		return "我在按调整后的方案重新核价。"
+		return singleEditReceipt
 	}
 	return ""
 }
@@ -241,4 +266,35 @@ func (e *Engine) closedQuoteAck(t *Turn, request string) bool {
 	return ts.lastResult != nil && ts.lastResult.Tool.Name == "quote_total" && ts.lastResultComplete &&
 		!ts.lastResultCut && ts.quoteRevision == nil && len(ts.unresolvedQuoteRequests) == 0 &&
 		len(ts.tasks) == 0 && len(ts.deliveries) == 0 && noMoreChanges.MatchString(NormalizePhrase(request))
+}
+
+// A model may speak a progress update in the same turn as its tool call.
+// Do not ask it for another acknowledgment after that update played. A
+// second model reply could ask a new question and stall a ready result.
+// Use a narrow allowlist for stand-alone instructions. A separate question,
+// a change with unresolved scope or a configured script keeps its own path.
+var simplePriceInstruction = regexp.MustCompile(`^(?:请|帮我|给我|麻烦|你|您|先)*(?:修改|调整|更新|重新|再)?(?:报价|报个价|计算保费|算一下保费|核算保费)(?:一下|吧)?$`)
+var announcedCalculation = regexp.MustCompile(`^(?:好的?|嗯|行)?我(?:正?在|现在|马上|先)?(?:按(?:照)?(?:这个|这份|刚才的?|原来的?|修改后的?|调整后的?)方案)?(?:帮您|为您|给您)?(?:重新)?(?:计算|核算|算一下|报价|核价)(?:一下)?(?:总?保费|价格|总价)?[。.!！]$`)
+
+func (e *Engine) submissionAlreadyAnnounced(p *pendingResponse) bool {
+	t := p.turn
+	if !e.opts.Cfg.Duplex.InterruptionRecovery || !p.server || !p.asyncSubmitted || !p.generatedAck || p.scripted != "" ||
+		t == nil || t.Scripted || !t.Committed() || !e.tracker.IsCurrent(t) || t.questionPrefix != "" ||
+		len(p.calls) != 1 || p.calls[0].Name != "quote_total" || t.interruption != nil || t.separateRecovery ||
+		e.waitingAnswer != nil || e.tools == nil || e.tools.quoteRevision != nil || len(e.tools.unresolvedQuoteRequests) != 0 {
+		return false
+	}
+	task := e.tools.tasks[p.scriptedTask]
+	if task == nil || task.Request.CallID == "" || task.Request.CallID != p.calls[0].ID ||
+		!t.Timings().CompletedNaturally || strings.ContainsAny(t.Transcript, "?？") {
+		return false
+	}
+	input := NormalizePhrase(t.Transcript)
+	if !simplePriceInstruction.MatchString(input) && !repriceOnly.MatchString(input) && !defaultQuoteOnly.MatchString(input) {
+		return false
+	}
+	t.mu.Lock()
+	spoken := strings.TrimSpace(strings.TrimPrefix(t.Spoken, t.Opened))
+	t.mu.Unlock()
+	return announcedCalculation.MatchString(spoken)
 }

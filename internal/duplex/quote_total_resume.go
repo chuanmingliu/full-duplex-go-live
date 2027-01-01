@@ -10,9 +10,13 @@ type quoteTotalPlayback struct {
 	heardBy     string
 	pending     bool
 	replayFirst bool
+	concise     bool // a validated current plan with separate, fixed playback spans
 }
 
 func (p quoteTotalPlayback) readout() string {
+	if p.concise {
+		return "总保费是" + p.amount + "元。"
+	}
 	return "这份方案的总保费是" + p.amount + "元。"
 }
 
@@ -26,7 +30,7 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 		text = r.completedText
 	}
 	owner := turn.ID == total.owner
-	if owner && turn.ID == d.initialTurn {
+	if owner && turn.ID == d.initialTurn && !total.concise {
 		if truncated {
 			// For a confirmed revision, retain only the new tool's lines. A
 			// generated draft may be incomplete or refer to displaced amounts.
@@ -50,7 +54,7 @@ func (e *Engine) noteTotalPlayback(d *quoteDelivery, turn *Turn, r PlaybackRepor
 	}
 	changed := priceOnly || d.noteCoveragePlayed(turn.ID, text, truncated)
 	var totalPlayed bool
-	if owner && turn.Scripted && (d.revisedBreakdown || turn.ID != d.initialTurn) {
+	if owner && turn.Scripted && (total.concise || d.revisedBreakdown || turn.ID != d.initialTurn) {
 		// A completed line premium may equal the total. Only the scripted
 		// total announcement retires the price, whichever end it plays at.
 		totalPlayed = strings.Contains(quotePlaybackText(text), quotePlaybackText(total.readout()))

@@ -303,7 +303,13 @@ func TestGroupedQuoteClosingEcho(t *testing.T) {
 			deltas = append(deltas, provider.LLMDelta{Text: string(ch)})
 		}
 		result := runReadoutBackend(t, "", readout, deltas, "", groups...)
-		if result.response != readout+tc.want+question || result.deltas != tc.want+question {
+		want := tc.want + question
+		// A genuine question survives the echo filter and now yields the
+		// floor. A second invitation must wait for a caller reply.
+		if strings.HasSuffix(tc.want, "？") {
+			want = tc.want
+		}
+		if result.response != readout+want || result.deltas != want {
 			t.Errorf("closing %q gave response %q, deltas %q", tc.prefix, result.response, result.deltas)
 		}
 	}

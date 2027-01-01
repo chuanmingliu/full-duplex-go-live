@@ -13,7 +13,7 @@ func TestPausedQuoteProposalReadback(t *testing.T) {
 		breakdown        bool
 	}{
 		{"三者险如果改成三百万。", `{"config":{"三者险":"300万"}}`, "您想看看三者险改成300万的方案，还有其他保障要调整吗？", true},
-		{"那四百万的也帮我算一下，其他都不变。", `{"configs":[{"三者险":"400万"}]}`, "您想再看三者险400万的方案，还有其他保障要调整吗？", false},
+		{"那四百万的也帮我算一下，其他都不变。", `{"configs":[{"三者险":"400万"}]}`, "您想再看三者险400万的方案，其他不变，对吗？", false},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
 			e, first := interruptedPlan(t)

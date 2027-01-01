@@ -211,17 +211,43 @@ func (f *phoneReply) finish(input string, needsReply bool) string {
 
 // During the early ASR round trip, a settled, complete hypothesis can already
 // start speculative work. The existing final match still gates all playback.
+func (r *asrRun) notePreview(text string, now time.Time) {
+	if r.previewText != text {
+		r.previewText, r.previewAt = text, now
+	}
+}
+
+// A late partial can start preparation, but the next utterance is
+// not confirmation of new words missing from the regular hypothesis.
+func (r *asrRun) onlyPreview(text string) bool {
+	return r != nil && !r.finalSeen && r.previewText != "" &&
+		sameWords(text, r.previewText) && !sameWords(text, r.lastText)
+}
+
+func (r *asrRun) preparationText(now time.Time, quietMS float64) string {
+	text, since := r.lastText, r.changedAt
+	if r.previewText != "" {
+		text, since = r.previewText, r.previewAt
+	}
+	if since.IsZero() || selectionInProgress(text) {
+		return ""
+	}
+	if completeQuestion.MatchString(text) ||
+		(now.Sub(since) >= 40*time.Millisecond && quietMS >= 40 && fillerThoughtComplete(text)) {
+		return text
+	}
+	return ""
+}
+
 func (e *Engine) speculatePendingFinal(run *asrRun, now time.Time) {
-	if run == nil || !e.quoteConversation() || run.changedAt.IsZero() {
+	if run == nil || !e.quoteConversation() {
 		return
 	}
-	// Match maybeSpeculate for explicitly ended questions. This only begins
-	// preparation; the final transcript still gates playback and tool calls.
-	explicit := e.hold == nil && completeQuestion.MatchString(run.lastText) && !e.acknowledging(run.lastText)
-	if !explicit && (now.Sub(run.changedAt) < 40*time.Millisecond || e.vad.TrailingSilenceMS() < 40 || !fillerThoughtComplete(run.lastText)) {
-		return
+	// No early audio or execution. Normal final matching must still
+	// confirm the prepared answer, or discard it and start again.
+	if text := run.preparationText(now, e.vad.TrailingSilenceMS()); text != "" {
+		e.speculateOnFinal(text)
 	}
-	e.speculateOnFinal(run.lastText)
 }
 
 var completeQuestion = regexp.MustCompile(`(?:吗|呢|多少|多少钱|是什么|什么意思|怎么办|怎么处理|怎么赔|怎么算|多久)[啊呀哦]?[？?。]?$|[？?]$`)

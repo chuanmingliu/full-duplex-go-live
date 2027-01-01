@@ -49,7 +49,7 @@ func TestWarmQuoteReceipts(t *testing.T) {
 				t.Fatalf("warmed %d/%d segments, err=%v", n, len(texts), err)
 			}
 			want := mode == "async" || mode == "configured" || mode == "overlap"
-			for _, text := range []string{"我在分别核算这几档的保费。", "我把刚才确认的几项一起算进去。"} {
+			for _, text := range []string{"我在核算这个方案的保费。", "我在分别核算这几档的保费。", "我把刚才确认的几项一起算进去。"} {
 				parts := segmentWhole(cfg, text)
 				if warm := len(MissingPhrases(cfg, tts, parts)) == 0; warm != want {
 					t.Fatalf("prewarmed=%v for %q, want %v", warm, text, want)

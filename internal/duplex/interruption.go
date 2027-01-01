@@ -64,6 +64,9 @@ func (e *Engine) interruptionSnapshot() *live.InterruptionContext {
 	if turn.resumePoint == nil && cutting == "" && turn.answerPlayed(completed) {
 		return nil
 	}
+	if e.redundantExplanationTail(turn, completed, cutting) {
+		return nil
+	}
 	// TTS removes Markdown and whitespace between segments. Match the final
 	// cut segment in spoken form. If the draft cannot be aligned, history and
 	// the caller's request are sufficient to regenerate the missing point.
@@ -190,7 +193,7 @@ func (e *Engine) bindInterruption(t *Turn) {
 func (e *Engine) ownsObligation(cp *live.InterruptionContext) bool {
 	// The dedicated result path owns interrupted readouts. A second,
 	// free-form generation could duplicate the callback or change its price.
-	if cp == nil || cp.ItemID == "" || cp.Request == "" {
+	if cp == nil || cp.ItemID == "" || cp.Request == "" || onlyInvitationRemains(cp) {
 		return false
 	}
 	// A delivery instruction is saved on the in-flight task. Its acknowledgment

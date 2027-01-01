@@ -52,6 +52,7 @@ type quoteScopeRequestState struct {
 	announce         bool
 	task             string
 	priceOnly        bool
+	priceFirst       bool // caller asked for the new total while inherited details were still pending
 }
 
 // This runs only on committed caller input. A speculative transcript must
@@ -74,6 +75,16 @@ func (e *Engine) rememberQuoteScope(turn *Turn) {
 	// A separate product question ("交强险保什么？") is answered now. It
 	// must not widen a previously narrowed callback to the entire plan.
 	text := NormalizePhrase(turn.Transcript)
+	if scope := &e.tools.readoutScope; scope.task == id && scope.revisedBreakdown {
+		// An updated price is independently deliverable. A request for
+		// it need not discard an interrupted explanation of the plan.
+		if afterChangeTotal.MatchString(text) && e.pendingPlanTotal(text) == id {
+			scope.priceFirst = true
+		} else if quoteTotalDirection.MatchString(text) || quoteCoverageDirection.MatchString(text) ||
+			quoteSequence.MatchString(text) {
+			scope.priceFirst = false
+		}
+	}
 	direction := quoteCoverageDirection.MatchString(text) || (quoteDirection(turn.Transcript) != "" && coverageRequest.MatchString(text))
 	if priceOnly || direction || (coverageRequest.MatchString(text) && (strings.Contains(text, "方案") || strings.Contains(text, "保障范围"))) {
 		scope := e.tools.readoutScope

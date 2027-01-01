@@ -55,6 +55,12 @@ var quoteWaitAck = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(
 var waitForDelivery = regexp.MustCompile(`^(?:嗯|好(?:的|吧)?|行|那|可以)*(?:(?:我(?:就|先)?)?等(?:你|您)(?:给我|帮我)?(?:报|说|告诉我)(?:一下)?(?:这)?(?:([两二三四五六七八九2-9])(?:个|档|份)的?)?(?:价格|报价|结果|保费|总价)|(?:你|您)?(?:算好|算完|核算好)(?:了|后|以后)?(?:就|再)?(?:告诉我|通知我|跟我说|报给?我)(?:一声|一下|结果|价格)?)(?:啊|呢|吧|哈)?$`)
 
 func (e *Engine) quoteWaitTask(text string) string {
+	// "Go ahead and read it" while an already-confirmed plan is
+	// pricing belongs to that task. Do not let a second generated
+	// readback get in front of a result arriving during recognition.
+	if e.awaitingPricePermission(text) {
+		return e.tools.quoteTaskID
+	}
 	text = NormalizePhrase(text)
 	wait := waitForDelivery.FindStringSubmatch(text)
 	if wait == nil && !waitingForQuote.MatchString(text) && !quoteWaitAck.MatchString(text) {

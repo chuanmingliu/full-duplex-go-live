@@ -90,6 +90,10 @@ func (e *Engine) prepareQuoteCoverage(d *quoteDelivery, turn *Turn) {
 		d.priceOnly = scope.priceOnly || (scope.revisedBreakdown && d.priceOnly)
 		d.coverageRequested = !d.priceOnly
 		d.revisedBreakdown = scope.revisedBreakdown && d.coverageRequested
+		if d.revisedBreakdown && scope.priceFirst {
+			d.total.replayFirst = true
+			d.total.concise = true
+		}
 	}
 	if d.revisedBreakdown {
 		d.coverage = revisedBreakdown(quotedLines(d))

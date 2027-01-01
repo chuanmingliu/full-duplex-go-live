@@ -42,3 +42,17 @@ func (e *Engine) interruptedReadout(t *Turn) string {
 	parts, _ := d.remainingQuoteParts()
 	return strings.Join(parts, "")
 }
+
+// Match the whole instruction. A request to continue an explanation or
+// a question about changing the quote must keep its normal answer.
+func (e *Engine) awaitingPricePermission(text string) bool {
+	ts := e.tools
+	if ts == nil || !e.opts.Cfg.Duplex.QuoteInterruptionRecovery || !ts.quoteTaskSingleRevision ||
+		ts.confirmedRevision == "" || ts.quoteTaskID == "" || !strings.Contains(text, "报") ||
+		strings.ContainsAny(text, "?？") || !finishReadout.MatchString(NormalizePhrase(text)) ||
+		e.waitingAnswer != nil || e.hold != nil || e.obligations.pending() {
+		return false
+	}
+	task := e.currentQuoteTask()
+	return task != nil && task.ID == ts.quoteTaskID
+}

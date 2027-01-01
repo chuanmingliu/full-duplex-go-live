@@ -70,3 +70,21 @@ func defaultQuoteGroups(raw []byte, rendered string) []string {
 	}
 	return groups
 }
+
+// The standard grouped readout already answers a standalone request for the
+// saved price. Finish on the final coverage line instead of asking the model
+// for an unsolicited assessment. Custom wording and compound requests keep
+// their normal continuation.
+func (e *Engine) playDefaultPriceRequest(turn *Turn, task *tools.Task) bool {
+	d := turn.quoteDelivery
+	if d == nil || !d.groupedDefault || d.task != task || d.initialTurn != turn.ID ||
+		d.status != "queued" || turn.Opening != "" || len(turn.readoutGroups) == 0 {
+		return false
+	}
+	request := NormalizePhrase(turn.originalRequest())
+	if !savedPriceAction.MatchString(request) && !initialPriceRequest.MatchString(request) && !defaultQuoteOnly.MatchString(request) {
+		return false
+	}
+	e.playQuoteGroups(turn, turn.readoutGroups)
+	return true
+}

@@ -28,6 +28,10 @@ func (e *Engine) collectWaitingAnswer(turn *Turn, calls []provider.ToolCall) []p
 			if turn.interruption != nil && !turn.separateRecovery {
 				answer = ""
 			} // Generate from the captured playback boundary.
+			// A new interruption can take this draft before playback.
+			if e.opts.Cfg.Duplex.InterruptionRecovery && !e.clientMode() {
+				answer, _ = replyThroughQuestion("", answer)
+			}
 			e.waitingAnswer = &toolWaitingAnswer{caller: turn, text: answer}
 		}
 	}

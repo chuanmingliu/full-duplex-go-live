@@ -3,6 +3,7 @@ package duplex
 import (
 	"encoding/json"
 	"regexp"
+	"strings"
 
 	"github.com/chuanmingliu/golive/internal/live"
 	"github.com/chuanmingliu/golive/internal/provider"
@@ -26,10 +27,16 @@ var initialQuoteContext = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|�
 // A bare "多少钱" might refer to a fee mentioned in those instructions.
 var savedPriceAction = regexp.MustCompile(`^(?:` + priceAcknowledgment + `|那|先|请|就|帮我|给我|麻烦|你|您)*(?:按|用)(?:这个|这份)?默认方案(?:帮我|给我|先|直接)?(?:报|算|查)(?:一下|下|个)?(?:总价|保费|价格|价)(?:吧|啊)?$`)
 
+// ASR may end the caller's choice or the beginning of an instruction
+// before the actual price question. Neither fragment authorizes pricing.
+// Admit these as prior context only for a self-contained default request.
+var savedPlanLead = regexp.MustCompile(`^(?:那|好(?:的)?|就|请|先|帮我|给我)*(?:(?:按|用)(?:这个|这份)?默认方案)?(?:那?(?:你|您)?先?把)?$`)
+
 func (e *Engine) canQuoteDefault(text string) bool {
 	request := NormalizePhrase(text)
-	explicit := savedPriceAction.MatchString(request)
-	if !explicit && !initialPriceRequest.MatchString(request) {
+	question := initialPriceRequest.MatchString(request)
+	explicit := savedPriceAction.MatchString(request) || (question && strings.Contains(request, "默认方案"))
+	if !explicit && !question {
 		return false
 	}
 	ts := e.tools
@@ -42,7 +49,8 @@ func (e *Engine) canQuoteDefault(text string) bool {
 	}
 	eligiblePrior := func(s string) bool {
 		s = NormalizePhrase(s)
-		return initialQuoteContext.MatchString(s) || (explicit && plainCheckout.MatchString(s) && checkoutQuestion(s))
+		return initialQuoteContext.MatchString(s) || (explicit &&
+			(savedPlanLead.MatchString(s) || (plainCheckout.MatchString(s) && checkoutQuestion(s))))
 	}
 	// ASR may split “三者险，多少钱” across two caller turns. The first
 	// part may still be awaiting a response and absent from history.

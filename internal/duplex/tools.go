@@ -1092,7 +1092,7 @@ func (e *Engine) maybeDeliver() {
 		return
 	}
 	ts := e.tools
-	if ts == nil || len(ts.deliveries) == 0 || e.muted || e.hangingUp() || e.ctx.Err() != nil || e.closeReceiptPending() {
+	if ts == nil || len(ts.deliveries) == 0 || e.muted || e.hangingUp() || e.ctx.Err() != nil || e.deferredSpeechBlocked() {
 		return
 	}
 	// Leave continuations in order until the caller releases the floor.
@@ -1211,10 +1211,9 @@ func (e *Engine) maybeDeliver() {
 	if task.Result.Err == nil && (turn.QuoteResult || task.Tool.OpeningFor(task.Result.Output) != "") {
 		ts.lastResult, ts.lastResultTurn, ts.lastResultCut, ts.lastResultHeard = task, turn.ID, false, ""
 		ts.lastResultComplete = false
-		e.startQuoteDelivery(task, turn)
-	}
-	if current && (e.playRevisedBreakdown(turn) || e.playDelayedRevision(turn, delivery)) {
-		return
+		if e.startCurrentReadout(turn, delivery, current) {
+			return
+		}
 	}
 	e.beginGeneration(turn, "task_result", false)
 }

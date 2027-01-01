@@ -113,3 +113,50 @@ func TestFreshComparisonStatusBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestUnclearComparisonStatusReplyLeavesAnnouncementToCallback(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		for _, text := range []string{"你算好，抱我？", "您核算完了，找我？"} {
+			e, task := queuedStatusComparison(t, ready)
+			// ASR speculation can precede tool completion by just one frame.
+			turn := e.tracker.Begin(text, true)
+			reply := e.directQuoteReply(turn)
+			if !turn.ackOnly || reply == "" {
+				t.Fatalf("ready=%v: status sent to the model: %q", ready, text)
+			}
+			guard := e.newQuoteSpeechGuard(turn)
+			if !ready {
+				e.onTaskDone(task)
+			}
+			if got := guard.push(reply, true); got != reply || strings.ContainsAny(got, "元块") || strings.Contains(got, "算好了") || strings.Contains(got, "结果到了") {
+				t.Fatalf("ready=%v: premature comparison: %q => %q", ready, reply, got)
+			}
+			if e.currentQuoteTask() != task || len(e.tools.deliveries) != 1 || e.tools.delivered != 0 || e.tools.quoteRevision != nil {
+				t.Fatal("status replaced or consumed the callback")
+			}
+		}
+	}
+}
+
+func TestUnclearComparisonStatusReplyKeepsOtherWork(t *testing.T) {
+	e, _ := queuedStatusComparison(t, false)
+	for _, text := range []string{"算完赔我？", "核算好退我？", "你算好，抱我，免赔额是什么？", "您核算完了，帮我加上车损险。", "你算好，别告诉我。", "别算了，去掉车损险。"} {
+		turn := &Turn{ID: "followup", Transcript: text}
+		if got := e.directQuoteReply(turn); got != "" || turn.ackOnly {
+			t.Errorf("consumed independent question or change %q: %q", text, got)
+		}
+	}
+	for _, turn := range []*Turn{
+		{ID: "split", Transcript: "你算好，抱我？", questionPrefix: "保额是什么意思？"},
+		{ID: "recovery", Transcript: "你算好，抱我？", waitingAnswerFor: &Turn{ID: "prior"}},
+	} {
+		if got := e.directQuoteReply(turn); got != "" || turn.ackOnly {
+			t.Errorf("lost earlier question in %s: %q", turn.ID, got)
+		}
+	}
+	e.tools.quoteRevisionSerial++
+	turn := &Turn{ID: "stale", Transcript: "你算好，抱我？"}
+	if got := e.directQuoteReply(turn); got != "" || turn.ackOnly {
+		t.Fatalf("stale comparison: %q", got)
+	}
+}

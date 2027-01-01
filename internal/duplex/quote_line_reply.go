@@ -77,6 +77,10 @@ func (e *Engine) waitingDuringQuote(turn *Turn) bool {
 	return cp == nil || cp.ItemID == d.total.owner || cp.ItemID == d.initialTurn
 }
 
+// The tool guard also protects ambiguous questions like “算完赔我？”.
+// Only answer delivery wording here, including the ASR homophone for 报.
+var comparisonDeliveryTail = regexp.MustCompile(`(?:抱给?|找|联系|告知|说给)我$`)
+
 func (e *Engine) directQuoteReply(turn *Turn) string {
 	if turn == nil || !e.quoteConversation() {
 		return ""
@@ -95,6 +99,10 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 		return reply
 	}
 	if reply := e.quotedLimitReply(turn.Transcript); reply != "" {
+		return reply
+	}
+	if reply := e.interruptedComparison(turn); reply != "" {
+		turn.resumedReadout = true
 		return reply
 	}
 	if reply := e.interruptedReadout(turn); reply != "" {
@@ -130,19 +138,36 @@ func (e *Engine) directQuoteReply(turn *Turn) string {
 		turn.ackOnly = true
 		return reply
 	}
+	// A short, unclear status follow-up is not authority to reconstruct
+	// prices from history. The comparison can finish between speculation
+	// and playback, so leave both its announcement and totals to the callback.
+	if !turn.QuoteResult && turn.Readout == "" && turn.resumePoint == nil && turn.combined == nil &&
+		turn.waitingAnswerFor == nil && turn.waitingTask == "" && e.unclearComparisonStatus(turn) &&
+		comparisonDeliveryTail.MatchString(NormalizePhrase(turn.Transcript)) {
+		turn.ackOnly = true
+		return "结果我在电话里跟您说。"
+	}
 	if turn.interruption != nil {
 		return ""
 	}
 	ts := e.tools
 	t := ts.lastResult
-	if t == nil || ts.lastResultCut || t.Tool.Name != "quote_total" || t.Cancelled() || len(ts.tasks) > 0 || len(ts.deliveries) > 0 {
+	if t == nil || t.Tool.Name != "quote_total" || t.Cancelled() || len(ts.tasks) > 0 || len(ts.deliveries) > 0 {
 		return ""
 	}
-	if ts.quoteRevision != nil || !ts.lastResultComplete {
+	if ts.quoteRevision != nil {
 		return ""
 	}
 	memory, version := e.memorySnapshot()
 	if t.Request.MemoryVersion != version && !quoteResultMatchesMemory(t, memory) {
+		return ""
+	}
+	if reply := e.riderInfoReply(turn); reply != "" {
+		return reply
+	}
+	// Catalog information is independent of which price finished playing.
+	// Anything relying on the actual figures still requires full playback.
+	if ts.lastResultCut || !ts.lastResultComplete {
 		return ""
 	}
 	if reply := e.comparedTierTotalReply(turn); reply != "" {

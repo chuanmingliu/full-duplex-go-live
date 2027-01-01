@@ -32,29 +32,6 @@ type tierPriceOption struct {
 	Same      bool
 }
 
-// Validate each tier against the price service, rather than deriving prices
-// from variant labels, a previously spoken amount or the difference.
-func (o tierPriceOption) validFor(selection map[string]any) bool {
-	if o.Same || o.Total == nil || *o.Total < 0 || o.Error != "" || len(o.Skipped) != 0 ||
-		!reflect.DeepEqual(o.Selection, selection) {
-		return false
-	}
-	seen := make(map[string]bool, len(o.Lines))
-	for _, line := range o.Lines {
-		if line.Coverage == "" || seen[line.Coverage] || line.Premium == nil || *line.Premium < 0 {
-			return false
-		}
-		if _, ok := selection[line.Coverage]; !ok {
-			return false
-		}
-		if line.Coverage == "三者险" && line.Choice != selection["三者险"] {
-			return false
-		}
-		seen[line.Coverage] = true
-	}
-	return seen["三者险"] && len(seen) == len(selection)
-}
-
 // Called only after directQuoteReply's completed, uninterrupted result checks.
 // Never select a plan or ask the tool to repeat a completed calculation.
 func (e *Engine) comparedTierTotalReply(turn *Turn) string {
@@ -113,9 +90,13 @@ func (e *Engine) verifiedComparedTier(tier string) *float64 {
 		Variants         []tierPriceOption
 	}
 
+	aliases := e.quoteSchema().Aliases
 	if json.Unmarshal(task.Result.Output, &q) != nil || !q.Compare || q.Status != "quote" || q.Currency != "CNY" ||
-		len(q.Variants) != len(configs) ||
-		!q.validFor(selection) {
+		q.Same || !validComparisonOption(q.tierPriceOption, selection, "三者险", aliases) {
+		return nil
+	}
+	q.Variants, _ = requestedPriceVariants(configs, q.tierPriceOption, q.Variants)
+	if len(q.Variants) != len(configs) {
 		return nil
 	}
 	var total *float64
@@ -124,7 +105,7 @@ func (e *Engine) verifiedComparedTier(tier string) *float64 {
 	}
 	for i, variant := range q.Variants {
 		selection["三者险"] = configs[i]["三者险"]
-		if !reflect.DeepEqual(variant.Change, configs[i]) || !variant.validFor(selection) {
+		if !reflect.DeepEqual(variant.Change, configs[i]) || variant.Same || !validComparisonOption(variant, selection, "三者险", aliases) {
 			return nil
 		}
 		if variant.Selection["三者险"] == tier {

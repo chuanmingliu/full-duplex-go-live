@@ -14,7 +14,9 @@ import (
 // Only the engine loop mutates the queue. Each generation gets its own
 // immutable checkpoint. A cut during a retry advances the same obligation.
 type speechObligation struct {
-	checkpoint live.InterruptionContext
+	readout         *quoteDelivery
+	quoteRevisionID string // proposal active when this answer was cut, retained across retries
+	checkpoint      live.InterruptionContext
 	// A later edit can answer an interrupted prompt. Adjacency in the
 	// queue alone does not prove the caller answered this particular turn.
 	interruptedBy         string
@@ -177,6 +179,33 @@ var conditionRedirect = regexp.MustCompile(`对了|换个|改问|插一句|算�
 var startsSeparateQuestion = regexp.MustCompile(`题外话|顺带|顺便|换个|改问|对了|插一句|再问|另外|请问|还有|以及`)
 var shortSubject = regexp.MustCompile(`^[\p{Han}]{1,3}$`)
 
+// A reported event can be the premise of the following consequence
+// question. Only join a short past action interrupted during an acknowledgment.
+// The caller's words remain in history and questionPrefix for a subsequent cut.
+// Never classify a requested operation, plan edit or price as such an event.
+var reportedEvent = regexp.MustCompile(`^(?:那)?(?:我)?(?:已经)?(报|交|付|提交|上传|寄|签|领|拿|修|喝|吃|关|开)(?:了|过)([\p{Han}]{1,6})$`)
+var eventControl = regexp.MustCompile(`改|调整|选|换|加|减|取消|删除|提高|降低|更新|报价|保费|金额|总价|价格|保额|万|元|确认|投保|帮|要|想|能否|可否`)
+var eventAck = regexp.MustCompile(`^(?:嗯+|好的?|明白了?|了解了?|知道了|收到(?:了)?)+$`)
+
+func acknowledgedEvent(cp *live.InterruptionContext, premise string) bool {
+	if !eventAck.MatchString(NormalizePhrase(cp.Segment)) || strings.ContainsAny(cp.Segment+cp.Draft, "？?") ||
+		eventControl.MatchString(premise) {
+		return false
+	}
+	event := reportedEvent.FindStringSubmatch(premise)
+	if event == nil {
+		return false
+	}
+	// An echo may rephrase the aspect marker. Do not discard another fact.
+	tail := NormalizePhrase(cp.Draft)
+	if tail == "" {
+		return true
+	}
+	tail = strings.TrimSuffix(strings.TrimPrefix(tail, "您"), "了")
+	echo := reportedEvent.FindStringSubmatch(tail)
+	return echo != nil && echo[1] == event[1] && echo[2] == event[2]
+}
+
 // A caller may pause after a time clause. Only fold a single short
 // duration question. The optional comma separates the timing topic,
 // never a second request.
@@ -207,7 +236,7 @@ func splitQuestionTail(cp *live.InterruptionContext, transcript string) bool {
 	}
 	if shortConsequence.MatchString(tail) {
 		both := premise + tail
-		return bareCondition.MatchString(premise) && !unansweredRequest(cp.Request) &&
+		return (bareCondition.MatchString(premise) || acknowledgedEvent(cp, premise)) && !unansweredRequest(cp.Request) &&
 			!explanationCue.MatchString(tail) && !separateIntent.MatchString(both) &&
 			!conditionRedirect.MatchString(both) && strings.Count(both, "会不会") == 1
 	}
@@ -443,7 +472,11 @@ func (e *Engine) enqueueSpeech(cp live.InterruptionContext) {
 		e.log.Warn("turn: obligation limit", "dropped", q.stack[1].checkpoint.ItemID)
 		q.stack = append(q.stack[:1], q.stack[2:]...)
 	}
-	q.stack = append(q.stack, &speechObligation{checkpoint: cp})
+	o := &speechObligation{checkpoint: cp, readout: e.readoutSource(cp)}
+	if e.tools != nil && e.tools.quoteRevision != nil {
+		o.quoteRevisionID = e.tools.quoteRevision.ID
+	}
+	q.stack = append(q.stack, o)
 	e.log.Info("turn: obligation queued", "source", cp.ItemID, "depth", len(q.stack))
 }
 
@@ -485,7 +518,8 @@ func (q *obligationQueue) settleForeground(spoken string) {
 			!holdingReply.MatchString(NormalizePhrase(answer)) {
 			before, _, found := strings.Cut(spoken, answer)
 			before = strings.TrimSpace(before)
-			if found && (before == "" || strings.HasSuffix(before, "。") || strings.HasSuffix(before, "；")) {
+			whole := found && (before == "" || strings.HasSuffix(before, "。") || strings.HasSuffix(before, "；"))
+			if whole || definitionRestated(cp, spoken) {
 				continue
 			}
 		}
@@ -498,6 +532,7 @@ func (q *obligationQueue) settleForeground(spoken string) {
 // The validated stage owns the edit and any selection prompt it answered.
 // Never retire an unfinished explanation, consent or the revision itself.
 func (e *Engine) retireCoveredEdit(p *pendingResponse) {
+	e.retireStagedOffer(p)
 	if len(e.obligations.stack) == 0 || !p.server || p.turn == nil || !p.turn.Committed() ||
 		!e.tracker.IsCurrent(p.turn) || p.turn.interruption == nil || !e.confirmsQuoteRevisions() ||
 		len(p.calls) != 1 || p.calls[0].Name != "quote_total" {
@@ -555,6 +590,7 @@ func (e *Engine) finishObligation(t *Turn, spoken string) {
 }
 
 func (e *Engine) drainObligations() bool {
+	e.retireInactiveReadouts()
 	e.retireRepeatedTotals()
 	q := &e.obligations
 	o := q.next()

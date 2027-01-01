@@ -15,18 +15,19 @@ import (
 // quoteDelivery lives on the engine loop, independently of trimmed history.
 // Its task retains the authoritative prices and their input snapshot.
 type quoteDelivery struct {
-	task              *tools.Task
-	initialTurn       string
-	status            string
-	sections          []quoteSection
-	total             quoteTotalPlayback
-	coverageRequested bool
-	revisedBreakdown  bool
-	groupedDefault    bool
-	priceOnly         bool
-	coverage          []coveragePoint
-	interruptions     int
-	epoch             int
+	task               *tools.Task
+	initialTurn        string
+	status             string
+	sections           []quoteSection
+	total              quoteTotalPlayback
+	coverageRequested  bool
+	revisedBreakdown   bool
+	groupedDefault     bool
+	preparedComparison bool // current comparison sections were validated against the tool result
+	priceOnly          bool
+	coverage           []coveragePoint
+	interruptions      int
+	epoch              int
 }
 
 type quoteSection struct {

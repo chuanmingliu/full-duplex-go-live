@@ -41,6 +41,13 @@ func (e *Engine) quotePromptReply(p *pendingResponse) string {
 	return e.validatedQuotePrompt(p)
 }
 
+func (e *Engine) adjustmentQuestion() string {
+	if e.tools.quoteRevisionSerial%2 == 0 {
+		return "其他保障还需要改吗？"
+	}
+	return "还有其他保障要调整吗？"
+}
+
 // This is a readback of a successful stage, never a confirmation or a quote.
 // Match the actual tool receipt against current state, including its note:
 // some clarification results have the same status but a different instruction.
@@ -67,9 +74,17 @@ func (e *Engine) validatedQuotePrompt(p *pendingResponse) string {
 	}
 	catalog := e.quoteSchema().Options
 	options := catalog["三者险"]
-	question := "还有其他保障要调整吗？"
-	if e.tools.quoteRevisionSerial%2 == 0 {
-		question = "其他保障还需要改吗？"
+	question := e.adjustmentQuestion()
+	// A stated constraint is already an answer to the open-ended
+	// adjustment question. Still obtain consent for the staged change.
+	if text := strings.TrimSpace(t.Transcript); extraLimitRequest.MatchString(text) &&
+		readbackUnchanged.MatchString(strings.TrimSuffix(NormalizePhrase(text), "吧")) {
+		question = "其他不变，对吗？"
+	}
+	if started == "" && !t.separateRecovery && !rev.ResumeBreakdown && t == e.lastCommitted && t.questionPrefix == "" {
+		if prompt := e.pricePairReadback(t, rev); prompt != "" {
+			return prompt
+		}
 	}
 	if reply := e.stagedSplitReadback(t, rev); reply != "" {
 		// The first turn may have echoed the edit while its receipt was
@@ -348,37 +363,6 @@ func (e *Engine) quotedLiabilityChoice(limit string) bool {
 		}
 	}
 	return matches == 1
-}
-
-// A follow-up may itself finish the interrupted confirmation. Only retire
-// that speech after natural playback, never the staged edit or its consent.
-var confirmationReadback = regexp.MustCompile(`^(?:嗯|好|好的|那|您|这个)*(?:三者险?|第三者责任险)(?:保额)?(?:按|调到|调成|改到|改成|换成|改为|是|就按)([0-9一二两三四五六七八九十百千]+万)(?:其他保障不变|其他不变|其他保障保持不变)?(?:这样对吗|这样可以吗|对吗|可以吗|还有其他保障要调整吗|还有别的要调整吗|其他保障还需要改吗)$`)
-
-func (e *Engine) settleSpokenConfirmation(t *Turn, spoken string) {
-	cp := t.interruption
-	if cp == nil || cp.Completed != "" || e.tools == nil || e.tools.quoteRevision == nil || len(e.obligations.stack) == 0 {
-		return
-	}
-	r := e.tools.quoteRevision
-	if len(r.Config) != 1 || len(r.Configs) > 0 || r.NeedsMedical || r.ResumeBreakdown {
-		return
-	}
-	limit := liabilityLimit(cp.Request)
-	if limit == "" || r.Config["三者险"] != limit {
-		return
-	}
-	m := confirmationReadback.FindStringSubmatch(NormalizePhrase(spoken))
-	if m == nil || canonicalLiabilityAmount(m[1]) != limit {
-		return
-	}
-	q := &e.obligations
-	for i, o := range q.stack {
-		if o.owner == nil && o.checkpoint.ItemID == cp.ItemID && o.checkpoint.Revision == cp.Revision && o.checkpoint.Request == cp.Request {
-			q.stack = append(q.stack[:i], q.stack[i+1:]...)
-			e.log.Info("turn: confirmation already played", "turn", t.ID, "source", cp.ItemID)
-			return
-		}
-	}
 }
 
 // Read only submitted changes. A prior comparison is not evidence that its

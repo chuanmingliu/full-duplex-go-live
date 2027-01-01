@@ -96,9 +96,9 @@ func (f *phoneReply) fallback(input string) string {
 			}
 		}
 		f.clarified = true
-		const locate = "您现在看到哪一步了？我从那儿接着讲。"
+		const locate = "您现在看到哪一步了？"
 		if strings.HasSuffix(f.previous, NormalizePhrase(locate)) {
-			return "方便说说卡在哪儿吗？比如找不到入口，还是提交不了？"
+			return "是找不到入口，还是提交不了？"
 		}
 		return locate
 	}
@@ -136,9 +136,30 @@ func (f *phoneReply) procedureReply(input string) string {
 	return ""
 }
 
+// A complete “请问。” yields the floor back to the caller. Do not
+// normalize trailing commas or other unfinished prefixes into this cue.
+// As with other direct replies, a speculative draft still waits for the
+// matching ASR final and is discarded if the full question follows.
+func (e *Engine) questionLead(turn *Turn) bool {
+	ts := e.tools
+	return strings.TrimSpace(turn.Transcript) == "请问。" && !turn.typedInput && !turn.Scripted &&
+		turn.Readout == "" && turn.Opening == "" && e.pendingInterruption == nil && e.waitingAnswer == nil &&
+		ts != nil && ts.quoteRevision == nil && len(ts.unresolvedQuoteRequests) == 0 &&
+		len(ts.tasks) == 0 && len(ts.deliveries) == 0 && !e.currentQuoteDelivery().automaticContinuation()
+}
+
 // A receipt for what was just heard can close an invitation. It cannot
 // dismiss a substantive reply, and a request to repeat stays open.
 var heardReceipt = regexp.MustCompile(`^(?:嗯|好|好的)?(?:两个|两种|两档|这两个|这两种|这两档)?都?听(?:到|清楚|清)了$`)
+
+// Leave the floor open after a standalone receipt. The caller has not
+// selected a plan or authorized a change. Pending edits and callbacks
+// keep the ordinary turn handling.
+func (e *Engine) heardQuoteReceipt(input string) bool {
+	return !strings.ContainsAny(input, "？?") && heardReceipt.MatchString(NormalizePhrase(input)) &&
+		e.tools != nil && e.tools.quoteRevision == nil && len(e.tools.unresolvedQuoteRequests) == 0 &&
+		e.waitingAnswer == nil && e.pendingQuoteID() == "" && e.hasQuotedSelection()
+}
 
 // An echo of the caller's receipt is not an unanswered question. Only
 // strip that prefix after a standalone receipt. Classify the remaining
@@ -147,27 +168,43 @@ var receiptEcho = regexp.MustCompile(`^(?:嗯|好|好的|对|那)*(?:您|你)?(?
 var receiptClose = regexp.MustCompile(`^就(?:行|好)了?(?:还有(?:哪儿|哪里|什么)不清楚的(?:跟我说|可以问我))?$`)
 var choiceInvitation = regexp.MustCompile(`^那?(?:您|你)(?:更)?(?:倾向|想选|打算选|考虑)(?:于)?哪(?:一)?(?:个|种|档)(?:方案|保额)?(?:呢|吗)?$`)
 
+// The speaker may put the plan before or after “您觉得”. Only a
+// standalone request for feedback is disposable. Keep any confirmation,
+// recommendation, price or condition attached to that same draft.
+const feedbackSubject = `(?:这个|这份|这套|这两个|这两档)?(?:报价方案|报价|价格|方案)`
+
+var quoteFeedback = regexp.MustCompile(`^(?:嗯|好|好的|那)*(?:[您你](?:觉得|看)` + feedbackSubject + `|` + feedbackSubject + `[您你](?:觉得|看))(?:怎么样|还?合适吗)(?:呢|啊)?$`)
+
 // A generic offer can be cut at the comma before the invitation. Check
 // the entire remaining draft so a condition, term or price stays open.
 var quoteOfferLead = regexp.MustCompile(`^(?:嗯嗯?|好)?那?(?:您|你)(?:看|觉得)(?:这个|这份|这套)?(?:报价|价格|方案)还?合适的话`)
 
 func courtesyInvitation(request, reply string) bool {
 	ack := strings.TrimSuffix(strings.TrimSuffix(NormalizePhrase(request), "小翠儿"), "小翠")
-	if !bareReply.MatchString(ack) && (strings.ContainsAny(request, "？?") || !heardReceipt.MatchString(ack)) {
+	receipt := heardReceipt.MatchString(ack)
+	if strings.ContainsAny(request, "？?") || (!receipt && !bareReply.MatchString(ack)) {
 		return false
 	}
-	text := strings.TrimPrefix(NormalizePhrase(reply), "好的")
-	if heardReceipt.MatchString(ack) && !strings.ContainsAny(request, "？?") {
+	text := NormalizePhrase(reply)
+	if receipt && bareReply.MatchString(text) {
+		return true
+	}
+	text = strings.TrimPrefix(text, "好的")
+	if receipt {
 		if echo := receiptEcho.FindString(text); echo != "" {
 			text = text[len(echo):]
-			if text == "" || receiptClose.MatchString(text) || choiceInvitation.MatchString(text) {
+			if text == "" || receiptClose.MatchString(text) {
 				return true
 			}
+			text = strings.TrimPrefix(strings.TrimPrefix(text, "就好"), "就行")
+		}
+		if choiceInvitation.MatchString(text) {
+			return true
 		}
 	}
-	if lead := quoteOfferLead.FindString(text); lead != "" && !strings.ContainsAny(request, "？?") {
+	if lead := quoteOfferLead.FindString(text); lead != "" {
 		tail := strings.TrimPrefix(text[len(lead):], "就")
 		return strings.HasPrefix("可以直接投保", tail)
 	}
-	return emptyInvitation.MatchString(text) || quoteInvitation.MatchString(text)
+	return emptyInvitation.MatchString(text) || quoteInvitation.MatchString(text) || quoteFeedback.MatchString(text)
 }

@@ -106,7 +106,7 @@ func TestCloseRequiresCallerAndPlayedFarewell(t *testing.T) {
 				e.commitTurn(e.beginCallerTurn("等等，先把报价给我。", false))
 			}
 			e.postPlaybackCompletion(closeReceipt(turn, tc.reply, tc.cut).report, tc.cut)
-			if e.closeReceiptPending() != tc.drop {
+			if e.deferredSpeechBlocked() != tc.drop {
 				t.Fatalf("unexpected close barrier for %s", tc.name)
 			}
 			e.runPosted()

@@ -59,7 +59,7 @@ func TestQuoteScriptCacheScope(t *testing.T) {
 	d.PhraseCacheLearnChars = 2
 	turn := &Turn{}
 	p := &speechPipe{e: e, turn: turn}
-	for _, text := range []string{comparisonReceipt, multipleEditReceipt} {
+	for _, text := range []string{singleVariantReceipt, comparisonReceipt, multipleEditReceipt} {
 		turn.quotePrompt = text
 		if !p.remembers(text) || p.remembers(text+"其他") {
 			t.Fatal("receipt cache scope", text)

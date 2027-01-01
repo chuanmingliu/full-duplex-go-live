@@ -126,7 +126,7 @@ func TestExtraLimitPairASRPauses(t *testing.T) {
 				p := stagePromptTest(t, e, tc.text, variant.args)
 				want := ""
 				if tc.match {
-					want = variant.prefix + "还有其他保障要调整吗？"
+					want = variant.prefix + "其他不变，对吗？"
 				}
 				if got := e.quotePromptReply(p); got != want {
 					t.Fatalf("got %q want %q", got, want)

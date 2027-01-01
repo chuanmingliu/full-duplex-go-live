@@ -574,14 +574,20 @@ func (e *Engine) onEarlyRunEvent(run *asrRun, ev asrEvent) {
 	case ev.res.Final:
 		text = joinTranscript(run.prefix, strings.TrimSpace(ev.res.Text))
 	default:
-		// An explicit question can arrive just after the early close. Prepare
-		// only while the continuation is silent. Do not update either ASR
-		// run: onEarlyFinal still cancels a guess if the words change.
+		// The recognizer can revise a partial after CloseSend. Update only
+		// the private guess while the continuation is silent. The original
+		// transcript remains authoritative for a timeout or empty final.
 		cur := e.asrRun
 		if e.userOpen && cur != nil && cur.continuation && !cur.finalSeen && !cur.sendDone && cur.raw == "" &&
 			e.vad.ActiveMS() == cur.activeAtOpen && e.quoteConversation() {
-			if partial := strings.TrimSpace(ev.res.Text); completeQuestion.MatchString(partial) {
-				e.speculateOnFinal(joinTranscript(run.prefix, partial))
+			if partial := strings.TrimSpace(ev.res.Text); partial != "" {
+				full := joinTranscript(run.prefix, partial)
+				now := time.Now()
+				run.notePreview(full, now)
+				if spec := e.liveSpeculation(); spec != nil && !sameWords(spec.Transcript, full) {
+					e.abandonSpeculation("the pending recognition was revised")
+				}
+				e.speculatePendingFinal(run, now)
 			}
 		}
 		return
@@ -1222,7 +1228,7 @@ func (e *Engine) speculateAtClose() {
 }
 
 func (e *Engine) startSpeculativeTurn(text string) {
-	if e.openingProtected() || e.openingInput != nil {
+	if e.danglingLead(text) || e.openingProtected() || e.openingInput != nil {
 		return
 	}
 	if _, cue := e.turnTaking.config.SplitCue(text); cue || (e.waitingForCallerCue() && e.bcSet.Matches(text)) {
@@ -1305,7 +1311,7 @@ func (e *Engine) onFinalTranscript(run *asrRun, text string) {
 		e.abandonSpeculation("the recognizer found no words")
 		return
 	}
-	if e.opts.Cfg.Duplex.IgnoreHesitations && endpoint.Hesitation(text) {
+	if e.danglingLead(text) || (e.opts.Cfg.Duplex.IgnoreHesitations && endpoint.Hesitation(text)) {
 		// "呃。" and then nothing: the caller drew breath to speak and has not
 		// yet. There is no question in it to answer, and answering it talks
 		// over the one that is coming.
@@ -1424,6 +1430,7 @@ func (e *Engine) commitTurn(turn *Turn) {
 		e.hold.interruption = nil
 	}
 	turn.commit(e.deps.Emit)
+	turn.priorLiabilityLimit = e.previousLiabilityLimit(turn)
 	e.retainQuoteRequest(turn)
 	if turn.Transcript == "" {
 		return
@@ -1443,6 +1450,10 @@ func (e *Engine) commitTurn(turn *Turn) {
 	// "the last confirmed turn" was this one.
 	if prev := e.lastCommitted; prev != nil && prev.ID != turn.ID {
 		e.ensureUserRecorded(prev)
+	}
+	if e.awaitingReply && !turn.Scripted && e.tracker != nil && e.tracker.IsCurrent(turn) && strings.TrimSpace(turn.Transcript) != "" {
+		turn.repliedToQuestion = e.awaitingReply
+		e.awaitingReply = false
 	}
 	e.lastCommitted = turn
 }

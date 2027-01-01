@@ -57,7 +57,11 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 		choice, _ = e.comparedLiabilityOption(text)
 	}
 	var args string
+	repriceID := e.interruptedRepriceID(text)
 	switch {
+	case repriceID != "":
+		raw, _ := json.Marshal(map[string]string{"revision_action": "confirm", "revision_id": repriceID})
+		args = string(raw)
 	case choice != nil:
 		// Stage the exact variant before any readback can be interrupted.
 		// A provider may acknowledge a choice without emitting a tool call.
@@ -98,7 +102,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	if cp != nil {
 		turn.interruption = cp
 	}
-	if tier == "" && choice == nil {
+	if tier == "" && choice == nil && repriceID == "" {
 		e.log.Info("quote: routing first saved plan request", "turn", turn.ID)
 		e.consumePriceInvitation(turn)
 		cp = turn.interruption
@@ -112,7 +116,7 @@ func (e *Engine) handleExplicitQuote(text string) bool {
 	e.ensureUserRecorded(turn)
 	if question {
 		e.waitingAnswer = &toolWaitingAnswer{caller: turn}
-	} else if !turn.separateRecovery && choice == nil {
+	} else if !turn.separateRecovery && choice == nil && repriceID == "" {
 		e.quoteFollowup = cp
 	}
 	call := provider.ToolCall{ID: "quote_" + turn.ID, Name: tool.Name, Arguments: args}

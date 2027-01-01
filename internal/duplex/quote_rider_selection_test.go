@@ -112,3 +112,86 @@ func TestRetireStagedRiderSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestRiderOptionOverview(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		ok          bool
+	}{
+		{"options", "医保外用药这块怎么选？", true},
+		{"variants", "请问医保外用药责任险有哪些档位呢？", true},
+		{"mixed", "医保外用药怎么选？再帮我算个价。", false},
+		{"recommendation", "医保外用药怎么选比较好？", false},
+		{"changed catalog", "医保外用药怎么选？", false},
+		{"no fixed tier", "医保外用药怎么选？", false},
+		{"no shared tier", "医保外用药怎么选？", false},
+		{"pending", "医保外用药怎么选？", false},
+		{"callback", "医保外用药怎么选？", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := comparisonChoiceEngine()
+			setUpRiderBase(e)
+			turn := &Turn{Transcript: tc.input}
+			options := e.quoteSchema().Options
+			options[thirdPartyMedical] = []string{"共享保额", "40万"}
+			switch tc.name {
+			case "changed catalog":
+				delete(options, driverMedical)
+			case "no fixed tier":
+				options[passengerMedical] = []string{"共享保额", "不投保"}
+			case "no shared tier":
+				options[thirdPartyMedical] = []string{"20万"}
+			case "pending":
+				e.tools.quoteRevision = &pendingQuoteRevision{}
+			case "callback":
+				turn.QuoteResult = true
+			}
+			before, version := e.memorySnapshot()
+			got := e.directQuoteReply(turn)
+			if (got != "") != tc.ok || turn.ackOnly {
+				t.Fatalf("reply %q", got)
+			}
+			if tc.ok && (!strings.Contains(got, "共享保额") || !strings.Contains(got, "单独") || strings.Contains(got, "？")) {
+				t.Fatal(got)
+			}
+			if after, v := e.memorySnapshot(); v != version || string(after) != string(before) || e.tools.async != 0 {
+				t.Fatal("informational reply changed plan")
+			}
+		})
+	}
+}
+
+func TestRiderOptionsWhileComparisonParked(t *testing.T) {
+	for _, mode := range []string{"valid", "paused", "other plan", "stale", "unprepared", "pending total"} {
+		t.Run(mode, func(t *testing.T) {
+			e, _ := cutPreparedComparison(t)
+			for _, name := range []string{thirdPartyMedical, driverMedical, passengerMedical} {
+				e.quoteSchema().Options[name] = []string{"共享保额", "10万"}
+			}
+			d := e.tools.quoteDelivery
+			switch mode {
+			case "paused":
+				d.status = "paused"
+			case "other plan":
+				d.task.Request.QuotePlanVersion++
+			case "stale":
+				e.tools.quoteRevisionSerial++
+			case "unprepared":
+				d.preparedComparison = false
+			case "pending total":
+				d.total.pending = true
+			}
+			status := d.status
+			got := e.directQuoteReply(&Turn{Transcript: "医保外用药如何选？"})
+			if strings.Contains(got, "共享保额") != (mode == "valid") {
+				t.Fatalf("reply %q", got)
+			}
+			if e.tools.lastResultComplete || !e.tools.lastResultCut || d.status != status || d.sections[0].Complete {
+				t.Fatal("changed playback state")
+			}
+			if got := e.directQuoteReply(&Turn{Transcript: "三百万那个方案总价是多少？"}); got != "" {
+				t.Fatal("unverified price", got)
+			}
+		})
+	}
+}

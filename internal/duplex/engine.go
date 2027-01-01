@@ -221,6 +221,7 @@ type Engine struct {
 	// words. If it is superseded before it is answered, its words still belong
 	// in the conversation. See ensureUserRecorded.
 	lastCommitted *Turn
+	awaitingReply bool // loop only, set by a naturally completed assistant question
 	recordedUser  map[string]bool
 	bcSet         *PhraseSet
 	echoWarned    bool
@@ -384,6 +385,10 @@ type asrEvent struct {
 }
 
 type asrRun struct {
+	// A late partial after CloseSend is only a preparation hint. It must
+	// never become the fallback transcript when recognition fails.
+	previewText string
+	previewAt   time.Time
 	// A genuine ASR final may arrive before the opener quiet interval.
 	pendingFillerFinal string
 	id                 uint64
@@ -910,15 +915,16 @@ func (e *Engine) handleDecision(d audio.Decision) {
 	case audio.DecisionStarted:
 		e.turnTaking.ackPending = false
 		e.turnTaking.deferred = nil
-		// A guess still unconfirmed here belongs to the utterance before this
-		// one — a new utterance cannot open inside the pause of an old one — and
-		// that utterance did end; only its final transcript is outstanding, and
-		// opening the recognizer for this one is about to discard it. The
-		// caller said those words, so the turn stands: confirm it, and let the
-		// floor logic below decide what becomes of its answer.
+		// A new utterance retires the previous recognizer. Keep a guess
+		// based on the previous transcript as usual, but never promote a
+		// private post-CloseSend preview to caller speech or consent.
 		if spec := e.liveSpeculation(); spec != nil {
-			e.tracker.Commit(spec.ID, spec.Revision)
-			e.commitTurn(spec)
+			if e.asrRun.onlyPreview(spec.Transcript) || e.earlyRun.onlyPreview(spec.Transcript) {
+				e.abandonSpeculation("new speech before the private ASR preview was confirmed")
+			} else {
+				e.tracker.Commit(spec.ID, spec.Revision)
+				e.commitTurn(spec)
+			}
 		}
 		e.userOpen = true
 		e.userSince = time.Now()
@@ -1361,15 +1367,25 @@ consume:
 			return
 		}
 	}
+	p.finishPlayback(false)
+}
+
+// Queue the terminal behind the audio that actually arrived. Player checks
+// the owner and generation again, so a late error cannot cut off a new turn.
+func (p *speechPipe) finishPlayback(failed bool) {
 	if p.ctx.Err() == nil && (p.soft.Load() || p.e.tracker.IsCurrent(p.turn)) {
-		p.ended = p.e.player.Enqueue(Segment{
-			Kind:     SegEnd,
-			content:  true,
-			Gen:      p.turn.Generation,
-			TurnID:   p.turn.ID,
-			owner:    p.turn,
-			Revision: p.turn.Revision,
+		queued := p.e.player.Enqueue(Segment{
+			Kind:            SegEnd,
+			synthesisFailed: failed,
+			content:         true,
+			Gen:             p.turn.Generation,
+			TurnID:          p.turn.ID,
+			owner:           p.turn,
+			Revision:        p.turn.Revision,
 		})
+		// A failed opening may have no playable audio and therefore no
+		// completion receipt. Keep the deferred-input fallback armed.
+		p.ended = queued && !failed
 	}
 }
 
@@ -1410,9 +1426,8 @@ func (p *speechPipe) remembers(text string) bool {
 	}
 	d := p.e.opts.Cfg.Duplex
 	// A confirmed tool receipt may exceed the ordinary learning limit.
-	// Restrict this exception to the two fixed, prewarmed scripts.
-	if d.PhraseCache && p.turn != nil && p.turn.quotePrompt == text &&
-		(text == comparisonReceipt || text == multipleEditReceipt) {
+	// Restrict this exception to fixed, prewarmed receipts.
+	if d.PhraseCache && p.turn != nil && p.turn.quotePrompt == text && fixedQuoteReceipt(text) {
 		return true
 	}
 	return d.PhraseCache && d.PhraseCacheLearnChars > 0 && len([]rune(text)) <= d.PhraseCacheLearnChars
@@ -1538,6 +1553,7 @@ func (p *speechPipe) speakOne(text string) bool {
 			// That is not the synthesizer being unavailable.
 			return false
 		}
+		p.finishPlayback(true)
 		p.e.log.Error("tts open failed", "err", err)
 		p.e.deps.Emit(live.NewError("server_error", "tts_unavailable", err.Error(), ""))
 		return false
@@ -1576,6 +1592,8 @@ func (p *speechPipe) speakOne(text string) bool {
 	}
 	chunks, err := stream.Synthesize(synthCtx, textForSynthesis(text))
 	if err != nil {
+		cancelSeg()
+		p.finishPlayback(true)
 		p.e.log.Error("tts synthesize failed", "err", err)
 		p.e.deps.Emit(live.NewError("server_error", "tts_error", err.Error(), ""))
 		p.e.dropTTSSession(stream)
@@ -1623,6 +1641,8 @@ func (p *speechPipe) speakOne(text string) bool {
 			return false
 		}
 		if chunk.Err != nil {
+			cancelSeg()
+			p.finishPlayback(true)
 			p.e.log.Error("tts chunk error", "err", chunk.Err)
 			p.e.dropTTSSession(stream)
 			return false

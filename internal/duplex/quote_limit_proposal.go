@@ -80,7 +80,7 @@ func (e *Engine) limitProposal(text string) string {
 		Compare  bool
 	}
 	if base == nil || !quoteResultMatchesMemory(task, memory) || json.Unmarshal(task.Result.Output, &receipt) != nil ||
-		receipt.Compare || receipt.Currency != "CNY" || !receipt.validFor(base) {
+		receipt.Compare || receipt.Currency != "CNY" || receipt.Same || !validComparisonOption(receipt.tierPriceOption, base, "三者险", e.quoteSchema().Aliases) {
 		return ""
 	}
 	args := map[string]any{"config": patch}

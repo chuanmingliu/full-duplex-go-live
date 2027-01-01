@@ -10,7 +10,7 @@ import (
 
 func TestExtraLimitPairReadback(t *testing.T) {
 	const ask = "那四百万的也帮我算一下，其他都不变。"
-	const reply = "三者险对比300万和400万两档，还有其他保障要调整吗？"
+	const reply = "三者险对比300万和400万两档，其他不变，对吗？"
 	for _, tc := range []struct{ name, prior, text, args, want string }{
 		{"staged pair", "300万", ask, twoLimitArgs, reply},
 		{"reverse", "300万", ask, `{"configs":[{"三者险":"400万"},{"三者险":"300万"}]}`, reply},

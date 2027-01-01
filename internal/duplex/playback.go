@@ -51,6 +51,9 @@ type Segment struct {
 	// readout captures deterministic-result content before the producer moves
 	// on. Output stamps are committed with the playback owner, not at enqueue.
 	readout bool
+	// On SegEnd, a provider failure leaves the unmarked phrase unfinished.
+	// There is no duration estimate for the missing tail.
+	synthesisFailed bool
 }
 
 // PlaybackReport binds heard output to the exact turn revision that owned it.
@@ -815,6 +818,11 @@ func (p *Player) finishTurn(gen *Generation, seg Segment) {
 	remaining := p.emittedMS - p.heardMSLocked()
 	totalMS := p.emittedMS
 	owner, ownerGen, ownerRevision := p.owner, p.activeGen, p.activeRevision
+	// A partial stream can contain just one syllable. Never estimate the
+	// whole sentence from its last packet or report natural completion.
+	if seg.synthesisFailed {
+		p.pendingText = ""
+	}
 	text := p.fullSpokenLocked()
 	p.mu.Unlock()
 
@@ -833,7 +841,7 @@ func (p *Player) finishTurn(gen *Generation, seg Segment) {
 	p.setSpeakingLocked(false)
 	p.mu.Unlock()
 
-	if graced {
+	if graced || seg.synthesisFailed {
 		p.reportTruncation(TruncationReport{owner: owner, Generation: ownerGen, Revision: ownerRevision,
 			TurnID:        seg.TurnID,
 			PlayedMS:      int64(totalMS),
