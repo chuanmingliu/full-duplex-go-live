@@ -33,7 +33,9 @@ For more details, see [blog.liuchuanming.ai](https://blog.liuchuanming.ai/).
 
 6. **Duplex Studio** generates and labels two-channel conversations for training full-duplex voice agents, inspired by [Speechify’s Simba Duet](https://speechify.ai/blog/simba-duet).
 
-7. **Warm transfer to human.** When a caller asks why their insurance quote changed, Xiaocui offers to bring in a human agent. With the caller’s consent, she briefs the agent privately before connecting them. If either person declines or the transfer fails, Xiaocui continues the conversation on the same call. [Watch the simulator demo (1:40)](demos/warm-transfer/warm-transfer.mp4?raw=1)
+7. **Warm transfer to human.** When a caller asks why their insurance quote changed, Xiaocui offers to bring in a human agent. With the caller’s consent, she briefs the agent privately before connecting them. If either person declines or the transfer fails, Xiaocui continues the conversation on the same call. *Simulator demo (1:40)*
+
+https://github.com/user-attachments/assets/b10ae943-59db-469c-9b77-68264752a3ef
 
 `codex/telephony-latency` is the active branch for optimizing the original
 GoLive service through **Active Call**. Shared improvements from the SIP/RTP
