@@ -96,6 +96,17 @@ func (s *Segmenter) RestartFirst() []string {
 // Pending reports buffered text not yet emitted.
 func (s *Segmenter) Pending() string { return string(s.buf) }
 
+// EndsInNumber reports whether a later delta could extend the trailing number.
+// A deadline must not speak half a price while the model is still streaming.
+func (s *Segmenter) EndsInNumber() bool {
+	n := len(s.buf)
+	if n == 0 {
+		return false
+	}
+	last := s.buf[n-1]
+	return unicode.IsDigit(last) || (n > 1 && (last == '.' || last == ',') && unicode.IsDigit(s.buf[n-2]))
+}
+
 // Push appends a delta and returns every segment now ready to speak.
 func (s *Segmenter) Push(delta string) []string {
 	var out []string
@@ -214,6 +225,9 @@ func (s *Segmenter) tryFlushAt(idx int) (string, bool) {
 
 	strong := strings.ContainsRune(strongTerminators, candidate)
 	weak := strings.ContainsRune(weakTerminators, candidate)
+	if candidate == ',' && idx > 0 && idx+1 < n && unicode.IsDigit(s.buf[idx-1]) && unicode.IsDigit(s.buf[idx+1]) {
+		weak = false // A thousands separator belongs to the number.
+	}
 	// A Latin period only ends a sentence when it is not part of a number and
 	// not an abbreviation, so "3.5 kg" and "Dr. Chen" stay whole.
 	if candidate == '.' && !s.isDecimalPoint(idx) && !s.isAbbreviation(idx) {

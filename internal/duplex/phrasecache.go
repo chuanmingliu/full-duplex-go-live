@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -194,6 +195,18 @@ func segmentWhole(cfg config.Config, text string) []string {
 	return out
 }
 
+var listenerPhrases = []string{"嗯嗯", "明白", "我在听", "嗯，您说", "嗯，你说", "嗯嗯，我在听"}
+
+// Only these fixed, non-personal receipts may exceed the phrase learning
+// limit. Keep warming and playback on the same allowlist.
+var fixedQuoteReceipts = [...]string{
+	initialPriceReceipt, comparisonReceipt, singleVariantReceipt, multipleEditReceipt, singleEditReceipt,
+}
+
+func fixedQuoteReceipt(text string) bool {
+	return slices.Contains(fixedQuoteReceipts[:], text)
+}
+
 // WarmPhrases synthesizes the server's fixed phrases into the shared cache, for
 // the default voice at the default client rate, and returns how many it added.
 //
@@ -211,8 +224,17 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 	if cfg.Greeting != "" {
 		texts = append(texts, segmentWhole(cfg, cfg.Greeting)...)
 	}
+	// Keep the greeting first. A live call suspends paced warming, so load
+	// the tool scripts and receipts before optional listener and opener variants.
+	texts = appendToolPhrases(cfg, texts)
 	if cfg.Duplex.Backchannel {
 		texts = append(texts, cfg.Duplex.BackchannelPhrases...)
+	}
+	if cfg.ToolsBaseURL != "" {
+		svc, err := tools.FetchBackchannelService(cfg.ToolsBaseURL, panelToken(cfg), 2*time.Second)
+		if err == nil && svc.Enabled {
+			texts = append(texts, listenerPhrases...)
+		}
 	}
 	if cfg.Duplex.HoldingFiller {
 		texts = append(texts, cfg.Duplex.HoldingFillerPhrases...)
@@ -221,7 +243,16 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 		texts = append(texts, cfg.Duplex.OpenerPhrases...)
 		texts = append(texts, cfg.Duplex.OpenerQuestionPhrases...)
 	}
+	added, _, err := warmTexts(ctx, cfg, tts, texts, ResolveVoice(cfg, ""), cfg.ClientRate, cfg.Language, log)
+	return added, err
+}
+
+func appendToolPhrases(cfg config.Config, texts []string) []string {
+	revisions := false
 	for _, t := range cfg.Tools {
+		if t.Name == "quote_total" && t.Async && t.Speech == tools.QuoteSpeechName {
+			revisions = true
+		}
 		if t.Ack != "" {
 			texts = append(texts, segmentWhole(cfg, t.Ack)...)
 		}
@@ -229,8 +260,18 @@ func WarmPhrases(ctx context.Context, cfg config.Config, tts provider.TTS, log *
 			texts = append(texts, segmentWhole(cfg, t.ResultOpening)...)
 		}
 	}
-	added, _, err := warmTexts(ctx, cfg, tts, texts, ResolveVoice(cfg, ""), cfg.ClientRate, cfg.Language, log)
-	return added, err
+	// confirmationTool clears the initial Ack on a confirmed revision.
+	// The session loads panel settings and decides whether to use a receipt.
+	if revisions && cfg.ToolsMemory && cfg.ToolsBaseURL != "" && cfg.Duplex.QuoteInterruptionRecovery {
+		for _, receipt := range fixedQuoteReceipts {
+			for _, part := range segmentWhole(cfg, receipt) {
+				if !slices.Contains(texts, part) {
+					texts = append(texts, part)
+				}
+			}
+		}
+	}
+	return texts
 }
 
 // WarmTexts synthesizes short phrases exactly as given into the shared cache
@@ -254,13 +295,25 @@ func FetchOpenersFor(cfg config.Config) (tools.Openers, error) {
 	if cfg.ToolsBaseURL == "" {
 		return tools.Openers{}, fmt.Errorf("no lead service configured")
 	}
+	return tools.FetchOpeners(cfg.ToolsBaseURL, panelToken(cfg), 3*time.Second)
+}
+
+func PanelFillerEnabled(cfg config.Config) bool {
+	if cfg.ToolsBaseURL == "" {
+		return false
+	}
+	filler, err := tools.FetchFillerService(cfg.ToolsBaseURL, panelToken(cfg), 2*time.Second)
+	return err == nil && filler.Enabled
+}
+
+func panelToken(cfg config.Config) string {
 	token := ""
 	if cfg.ToolsTokenFile != "" {
 		if b, err := os.ReadFile(cfg.ToolsTokenFile); err == nil {
 			token = strings.TrimSpace(string(b))
 		}
 	}
-	return tools.FetchOpeners(cfg.ToolsBaseURL, token, 3*time.Second)
+	return token
 }
 
 // MissingPhrases says which of the texts are not yet in the cache for the
@@ -458,7 +511,7 @@ func isRateLimited(err error) bool {
 func synthesizeWhole(ctx context.Context, stream provider.TTSStream, text string) ([]byte, error) {
 	segCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	chunks, err := stream.Synthesize(segCtx, text)
+	chunks, err := stream.Synthesize(segCtx, textForSynthesis(text))
 	if err != nil {
 		return nil, err
 	}

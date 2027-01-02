@@ -1,0 +1,11 @@
+[Unit]
+Description=GoLive CRM quotation event delivery
+
+[Service]
+ExecStart=%h/golive-telephony/bin/quotation-events-linux-amd64 -journal-events-dir %h/golive-journal/quotation-events -token-file %h/golive-crm/api.token
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

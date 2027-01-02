@@ -16,10 +16,11 @@ import (
 // responses, so it is pinned here.
 func TestSignedURLSignsUnescapedParameters(t *testing.T) {
 	a := &ASR{
-		AppID:     "1250000000",
-		SecretID:  "AKIDtestsecretid",
-		SecretKey: "testsecretkey",
-		Engine:    "16k_zh",
+		AppID:       "1250000000",
+		SecretID:    "AKIDtestsecretid",
+		SecretKey:   "testsecretkey",
+		Engine:      "16k_zh",
+		HotwordList: "驾乘|11,共享|11",
 	}
 	now := time.Unix(1_700_000_000, 0)
 
@@ -36,6 +37,9 @@ func TestSignedURLSignsUnescapedParameters(t *testing.T) {
 	}
 
 	query := parsed.Query()
+	if query.Get("hotword_list") != a.HotwordList {
+		t.Fatal("signed URL did not preserve the hotword list")
+	}
 	signature := query.Get("signature")
 	if signature == "" {
 		t.Fatal("no signature in the URL")
@@ -72,6 +76,9 @@ func TestSignedURLDisablesProviderVAD(t *testing.T) {
 		t.Fatal(err)
 	}
 	values := q.Query()
+	if values.Has("hotword_list") {
+		t.Fatal("unconfigured hotword_list should be omitted")
+	}
 
 	// golive owns turn segmentation. Letting Tencent segment as well produces
 	// two disagreeing notions of where an utterance ends.

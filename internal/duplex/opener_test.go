@@ -21,6 +21,24 @@ import (
 	"github.com/chuanmingliu/golive/internal/tools"
 )
 
+// openerLogBuffer lets tests inspect logs while engine goroutines are writing.
+type openerLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *openerLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *openerLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // The opener: when the caller's turn is judged over and the model's first
 // clause is not in yet, the engine says a warmed opener from the phrase cache
 // at the pause; the model's own opening, if it is the same words, is said
@@ -43,7 +61,7 @@ func TestTheAnswerOpensFromTheCacheAtThePause(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 700 * time.Millisecond // a slow turn: the model's clause is well after the pause
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -94,6 +112,9 @@ func TestWithoutOpener(t *testing.T) {
 		{"好的，没问题。", "好的，", "没问题。", true},
 		{"好的。", "好的，", "", true},
 		{"好的没问题", "好的，", "没问题", true},
+		{"行李丢了。", "行，", "行李丢了。", false},
+		{"对方全责。", "对，", "对方全责。", false},
+		{"行，没问题。", "行，", "没问题。", true},
 		{"明白，没问题。", "好的，", "明白，没问题。", false},
 	} {
 		got, ok := withoutOpener(tc.text, tc.opener)
@@ -139,10 +160,10 @@ func TestAnOpenerBecomesABackchannelWhenTheCallerGoesOn(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 600 * time.Millisecond
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
-		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
+		Deps{ASR: asr, LLM: &blockedFirstOpenerLLM{LLM: llm}, TTS: tts, Emit: c.emit, Log: logger})
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Log(logs.String())
@@ -288,7 +309,7 @@ func TestTheOpenerFitsTheCallersWordsFromTheLeadServicesScenarios(t *testing.T) 
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 700 * time.Millisecond
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -343,7 +364,7 @@ func TestTheContentFigureIsTheAnswersFirstAudioNotItsRequest(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 700 * time.Millisecond // the clause, not the opener, binds
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -386,7 +407,7 @@ func TestTheQuietHeadOfTheOpenerAndTheFirstSegmentIsCut(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 300 * time.Millisecond
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -445,7 +466,7 @@ func TestTheFirstWordAfterAStrippedOpenerIsStillAFirstSegment(t *testing.T) {
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 300 * time.Millisecond
 	llm.DelayPerRune = 20 * time.Millisecond
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -499,10 +520,10 @@ func TestAFragmentAfterABackchannelOpensWithAPhraseOfAnotherKind(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 900 * time.Millisecond // the answer itself is late; the opener must not wait for it
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
-		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
+		Deps{ASR: asr, LLM: &blockedFirstOpenerLLM{LLM: llm}, TTS: tts, Emit: c.emit, Log: logger})
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Log(logs.String())
@@ -588,7 +609,7 @@ func TestSegmentsStayInOrderWhenOneDeltaCarriesSeveralAndTheFirstIsStripped(t *t
 	asr := newTrailingASR("今天天气怎么样")
 	asr.msPerRune = 150
 	llm := &oneDeltaLLM{text: "好的，我听到你说今天天气怎么样。让我确认一下细节，然后给你一个完整的答复。好的，再见。", delay: 300 * time.Millisecond}
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -674,7 +695,7 @@ func TestAnAllQuietFirstSegmentStillCounts(t *testing.T) {
 	asr.msPerRune = 150
 	llm := mock.NewLLM()
 	llm.FirstTokenDelay = 300 * time.Millisecond
-	var logs bytes.Buffer
+	var logs openerLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e := startEngine(t, Options{Cfg: cfg.opts.Cfg, Delegation: cfg.opts.Delegation, Speculative: true, Language: cfg.opts.Cfg.Language, Voice: ResolveVoice(cfg.opts.Cfg, "")},
 		Deps{ASR: asr, LLM: llm, TTS: tts, Emit: c.emit, Log: logger})
@@ -734,7 +755,7 @@ func TestTheFloorIsFreeForTheNextOpenerWhileABackchannelDrains(t *testing.T) {
 	waitFor(t, "the opener to be heard", 2*time.Second, func() bool { return bytesFor("item_1") > 24000/2 })
 
 	// The caller went on: the opener stands, the rest is dropped.
-	p.FinishOpenerAsBackchannel("item_1")
+	p.FinishOpenerAsBackchannel("item_1", gen.Current())
 	if p.PendingMS() <= 0 {
 		t.Fatal("nothing in the air after the backchannel; the drain is not exercised")
 	}
@@ -826,5 +847,30 @@ func TestOpenersRotateThroughThePoolBeforeRepeating(t *testing.T) {
 		if said[i] == said[i-1] {
 			t.Fatalf("an opener repeated at once: %v", said)
 		}
+	}
+}
+
+func TestQuoteConversationDirectAnswer(t *testing.T) {
+	e, _, _, p := newAckHandoffTest(t)
+	e.tools.byName = map[string]tools.Tool{"quote_total": {Name: "quote_total"}}
+	e.opts.Cfg.Duplex.Opener = true
+	e.opts.Cfg.Duplex.OpenerPhrases = []string{"行，"}
+	p.turn.Transcript = "行李呢？"
+	if e.planOpener(p.turn) != "" || p.turn.OpenerPlanned != "" {
+		t.Fatal("planned a cached opener for a brief follow-up")
+	}
+	if !strings.Contains(e.systemPrompt(false), quoteConversationStyle) {
+		t.Fatal("missing conversational guidance")
+	}
+}
+
+func TestQuotePhonePreference(t *testing.T) {
+	history := []provider.Message{
+		{Role: provider.RoleUser, Content: "微信先不看了。"},
+		{Role: provider.RoleAssistant, Content: "您说。"},
+		{Role: provider.RoleUser, Content: "对方没保险呢？"},
+	}
+	if !strings.Contains(quoteReplyNote(history), "已选择电话") || strings.Contains(quoteReplyNote(history[1:]), "已选择电话") {
+		t.Fatal("phone preference must follow the caller's history")
 	}
 }

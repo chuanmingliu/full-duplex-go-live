@@ -99,6 +99,12 @@ func accountRPMs(keys []string) []int {
 	return out
 }
 
+// AccountResting lets optional hedges skip a refused account. Otherwise
+// opening a spare can silently route back to the only usable account.
+func (t *TTS) AccountResting(n int) bool {
+	return t.rests.resting(n, time.Now())
+}
+
 // AccountRPM implements provider.AccountLimiter.
 func (t *TTS) AccountRPM(n int) int {
 	if n >= 0 && n < len(t.RPMs) {

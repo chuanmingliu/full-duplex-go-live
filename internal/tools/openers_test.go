@@ -15,8 +15,10 @@ func TestTheDefaultOpenersParseAndMatchByTheCallersWords(t *testing.T) {
 		question bool
 		want     string
 	}{
-		{"这个一共多少钱啊", true, "price"},
-		{"三者险能不能改成三百万", true, "tier"},
+		{"这个一共多少钱啊", true, ""},
+		{"三者险能不能改成三百万", true, ""},
+		{"三者险三百万要多少钱", true, ""},
+		{"再和三百万比较一下", true, ""},
 		{"座位险是保什么的", true, "coverage"},
 		{"去年出过一次险", false, "claim"},
 		{"我再看看别家的吧", false, "doubt"},
@@ -33,11 +35,6 @@ func TestTheDefaultOpenersParseAndMatchByTheCallersWords(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%q (question %v): scenario %q, want %q", tc.words, tc.question, got, tc.want)
 		}
-	}
-	// The price scenario is first, so a price question about a tier opens
-	// on the price.
-	if sc := o.Match("三者险三百万要多少钱", true); sc == nil || sc.ID != "price" {
-		t.Fatalf("order: %v", sc)
 	}
 	if n := len(o.Phrases()); n < 10 {
 		t.Fatalf("%d phrases to cache", n)

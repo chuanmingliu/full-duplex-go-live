@@ -30,8 +30,10 @@ const (
 
 // Message is one conversation turn handed to an LLM.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	// PlaybackContext is private turn metadata expanded when building an LLM request.
+	PlaybackContext string `json:"-"`
+	Role            string `json:"role"`
+	Content         string `json:"content"`
 	// ToolCallID ties a RoleTool message to the call it answers.
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	// Name is the tool name for RoleTool messages.

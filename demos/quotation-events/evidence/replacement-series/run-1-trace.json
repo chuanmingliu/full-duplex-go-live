@@ -1,0 +1,408 @@
+{
+  "tool_calls": [
+    {
+      "at": "2026-11-29T23:22:05.177+08:00",
+      "arguments": {
+        "config": {
+          "三者险": "200万"
+        }
+      }
+    },
+    {
+      "at": "2026-11-29T23:22:08.575+08:00",
+      "arguments": {
+        "config": {
+          "三者险": "300万"
+        }
+      }
+    }
+  ],
+  "prompt_audit": {
+    "assistant_instructions": [
+      "你叫小翠，是电话车险客服。根据客户实际说出的险种和保额报价。听不清具体保额先询问，不要猜测。",
+      "客户说清楚保额并要求报价时，立即调用 quote_total，将客户说的险种和保额填入 config。保额用万为单位的阿拉伯数字加万字。客户要求比较，调用 quote_total，configs 只传新增选项。不要自行计算价格。等待期间自然回答其他问题。系统读出金额后别再重复。",
+      "您好，请问需要什么帮助？"
+    ],
+    "tool_description": "为客户实际指定的险种和保额报价，比较时传新增选项。",
+    "tool_parameters": {
+      "type": "object",
+      "properties": {
+        "config": {
+          "type": "object",
+          "description": "险种名称到客户指定保额的映射"
+        },
+        "configs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "客户要比较的其他险种配置"
+        }
+      }
+    }
+  },
+  "recording_start": "2026-11-29T23:22:00.338538678+08:00",
+  "caller_asr": [
+    {
+      "text": "您好。",
+      "at": "2026-11-29T23:22:01.372+08:00"
+    },
+    {
+      "text": "您好。",
+      "at": "2026-11-29T23:22:01.523+08:00"
+    },
+    {
+      "text": "两百万三者险。",
+      "at": "2026-11-29T23:22:03.751+08:00"
+    },
+    {
+      "text": "两百万三者险，帮我报价。",
+      "at": "2026-11-29T23:22:04.783+08:00"
+    },
+    {
+      "text": "两百万三者险，帮我报价。",
+      "at": "2026-11-29T23:22:04.923+08:00"
+    },
+    {
+      "text": "不用两百万了。",
+      "at": "2026-11-29T23:22:06.947+08:00"
+    },
+    {
+      "text": "不用两百万了，改成三百万。",
+      "at": "2026-11-29T23:22:08.201+08:00"
+    },
+    {
+      "text": "不用两百万了，改成三百万。",
+      "at": "2026-11-29T23:22:08.382+08:00"
+    },
+    {
+      "text": "谢谢。",
+      "at": "2026-11-29T23:22:31.777+08:00"
+    },
+    {
+      "text": "谢谢，再见。",
+      "at": "2026-11-29T23:22:32.460+08:00"
+    },
+    {
+      "text": "谢谢，再见。",
+      "at": "2026-11-29T23:22:32.622+08:00"
+    }
+  ],
+  "case": "spoken-replacement",
+  "call": "out-mx1zmaqw-tyt4",
+  "run": "sim-b7514f4d1d2cf0f58c0f8e08",
+  "session": "sess_7f270cdf4d300a97682780f4",
+  "rate": 16000,
+  "phase": "completed",
+  "termination": "remote_hangup",
+  "actions": [
+    {
+      "id": "ask",
+      "result": "requested",
+      "at_ms": 3529
+    },
+    {
+      "id": "ask",
+      "result": "started",
+      "at_ms": 3529
+    },
+    {
+      "id": "ask",
+      "result": "completed",
+      "at_ms": 5582
+    },
+    {
+      "id": "revision",
+      "result": "requested",
+      "at_ms": 6929
+    },
+    {
+      "id": "revision",
+      "result": "started",
+      "at_ms": 6929
+    },
+    {
+      "id": "revision",
+      "result": "completed",
+      "at_ms": 9074
+    },
+    {
+      "id": "finish",
+      "result": "requested",
+      "at_ms": 32229
+    },
+    {
+      "id": "finish",
+      "result": "started",
+      "at_ms": 32229
+    },
+    {
+      "id": "finish",
+      "result": "completed",
+      "at_ms": 33305
+    }
+  ],
+  "history": {
+    "expires": "2026-11-29T23:51:59.513543823+08:00",
+    "history": [
+      {
+        "at": "2026-11-29T23:21:59.514572326+08:00",
+        "action": "subscribed",
+        "detail": "quotation.ready"
+      },
+      {
+        "at": "2026-11-29T23:21:59.514929864+08:00",
+        "action": "subscribed",
+        "detail": "quotation.failed"
+      },
+      {
+        "at": "2026-11-29T23:22:05.178603673+08:00",
+        "action": "caller intent",
+        "detail": "revision 1 · template"
+      },
+      {
+        "at": "2026-11-29T23:22:05.178629404+08:00",
+        "action": "pricing started",
+        "detail": "f7848c6b-2f2a-4c1f-80d6-b65a95d28fe6 · 三者险200万 · 7559 ms"
+      },
+      {
+        "at": "2026-11-29T23:22:08.57567863+08:00",
+        "action": "caller intent",
+        "detail": "revision 2 · template"
+      },
+      {
+        "at": "2026-11-29T23:22:08.575695376+08:00",
+        "action": "pricing started",
+        "detail": "ad9a2514-ebfe-4d34-ad8e-be31f67ae1e4 · 三者险300万 · 8596 ms"
+      },
+      {
+        "at": "2026-11-29T23:22:12.741905826+08:00",
+        "action": "superseded callback ignored",
+        "detail": "quotation.ready · f7848c6b-2f2a-4c1f-80d6-b65a95d28fe6"
+      },
+      {
+        "at": "2026-11-29T23:22:17.172335085+08:00",
+        "action": "callback received",
+        "detail": "quotation.ready · ad9a2514-ebfe-4d34-ad8e-be31f67ae1e4"
+      },
+      {
+        "at": "2026-11-29T23:22:17.172628662+08:00",
+        "action": "eligible readout",
+        "detail": "template · 三者险300万1700元，合计1700元。"
+      },
+      {
+        "at": "2026-11-29T23:22:23.752880713+08:00",
+        "action": "playback completed",
+        "detail": "item_9 · 保费给您计算好了，三者险300万1700元，合计1700元。您看这个方案可以吗？"
+      },
+      {
+        "at": "2026-11-29T23:22:34.66838964+08:00",
+        "action": "call closed",
+        "detail": "out-mx1zmaqw-tyt4"
+      }
+    ],
+    "pricing_jobs": 2,
+    "run": "sim-6f813cc8-ee54-438d-b386-b7629ba62003"
+  },
+  "engine": [
+    {
+      "msg": "tools: task submitted",
+      "task": "t1"
+    },
+    {
+      "msg": "tools: task submitted",
+      "task": "t2"
+    },
+    {
+      "msg": "tools: task result",
+      "task": "t2",
+      "total": "1700",
+      "status": "quote"
+    },
+    {
+      "msg": "tools: delivering a task's result",
+      "task": "t2",
+      "interrupting": "false"
+    }
+  ],
+  "output_segments": [
+    {
+      "text": "您好，请问需要什么帮助？",
+      "at": "2026-11-29T23:22:00.894794666+08:00"
+    },
+    {
+      "text": "您好，",
+      "at": "2026-11-29T23:22:01.878407892+08:00"
+    },
+    {
+      "text": "这里是电话车险客服小翠，请问有什么可以帮您？",
+      "at": "2026-11-29T23:22:02.447031892+08:00"
+    },
+    {
+      "text": "我查一下。",
+      "at": "2026-11-29T23:22:05.743277939+08:00"
+    },
+    {
+      "text": "我查一下。",
+      "at": "2026-11-29T23:22:08.976719571+08:00"
+    },
+    {
+      "text": "保费给您计算好了，",
+      "at": "2026-11-29T23:22:17.353551297+08:00"
+    },
+    {
+      "text": "三者险300万1700元，合计1700元。",
+      "at": "2026-11-29T23:22:18.515863297+08:00"
+    },
+    {
+      "text": "您看这个方案可以吗？",
+      "at": "2026-11-29T23:22:21.952424297+08:00"
+    },
+    {
+      "text": "行，再见。",
+      "at": "2026-11-29T23:22:32.986888379+08:00"
+    }
+  ],
+  "timeline": [
+    {
+      "recording_seconds": 0.556,
+      "at": "2026-11-29T23:22:00.894794666+08:00",
+      "event": "Xiaocui · 您好，请问需要什么帮助？"
+    },
+    {
+      "recording_seconds": 1.033,
+      "at": "2026-11-29T23:22:01.372+08:00",
+      "event": "ASR · 您好。"
+    },
+    {
+      "recording_seconds": 1.184,
+      "at": "2026-11-29T23:22:01.523+08:00",
+      "event": "ASR · 您好。"
+    },
+    {
+      "recording_seconds": 1.54,
+      "at": "2026-11-29T23:22:01.878407892+08:00",
+      "event": "Xiaocui · 您好，"
+    },
+    {
+      "recording_seconds": 2.108,
+      "at": "2026-11-29T23:22:02.447031892+08:00",
+      "event": "Xiaocui · 这里是电话车险客服小翠，请问有什么可以帮您？"
+    },
+    {
+      "recording_seconds": 3.412,
+      "at": "2026-11-29T23:22:03.751+08:00",
+      "event": "ASR · 两百万三者险。"
+    },
+    {
+      "recording_seconds": 4.444,
+      "at": "2026-11-29T23:22:04.783+08:00",
+      "event": "ASR · 两百万三者险，帮我报价。"
+    },
+    {
+      "recording_seconds": 4.584,
+      "at": "2026-11-29T23:22:04.923+08:00",
+      "event": "ASR · 两百万三者险，帮我报价。"
+    },
+    {
+      "recording_seconds": 4.84,
+      "at": "2026-11-29T23:22:05.178603673+08:00",
+      "event": "caller intent · revision 1 · template"
+    },
+    {
+      "recording_seconds": 4.84,
+      "at": "2026-11-29T23:22:05.178629404+08:00",
+      "event": "pricing started · f7848c6b-2f2a-4c1f-80d6-b65a95d28fe6 · 三者险200万 · 7559 ms"
+    },
+    {
+      "recording_seconds": 5.405,
+      "at": "2026-11-29T23:22:05.743277939+08:00",
+      "event": "Xiaocui · 我查一下。"
+    },
+    {
+      "recording_seconds": 6.608,
+      "at": "2026-11-29T23:22:06.947+08:00",
+      "event": "ASR · 不用两百万了。"
+    },
+    {
+      "recording_seconds": 7.862,
+      "at": "2026-11-29T23:22:08.201+08:00",
+      "event": "ASR · 不用两百万了，改成三百万。"
+    },
+    {
+      "recording_seconds": 8.043,
+      "at": "2026-11-29T23:22:08.382+08:00",
+      "event": "ASR · 不用两百万了，改成三百万。"
+    },
+    {
+      "recording_seconds": 8.237,
+      "at": "2026-11-29T23:22:08.57567863+08:00",
+      "event": "caller intent · revision 2 · template"
+    },
+    {
+      "recording_seconds": 8.237,
+      "at": "2026-11-29T23:22:08.575695376+08:00",
+      "event": "pricing started · ad9a2514-ebfe-4d34-ad8e-be31f67ae1e4 · 三者险300万 · 8596 ms"
+    },
+    {
+      "recording_seconds": 8.638,
+      "at": "2026-11-29T23:22:08.976719571+08:00",
+      "event": "Xiaocui · 我查一下。"
+    },
+    {
+      "recording_seconds": 12.403,
+      "at": "2026-11-29T23:22:12.741905826+08:00",
+      "event": "superseded callback ignored · quotation.ready · f7848c6b-2f2a-4c1f-80d6-b65a95d28fe6"
+    },
+    {
+      "recording_seconds": 16.834,
+      "at": "2026-11-29T23:22:17.172335085+08:00",
+      "event": "callback received · quotation.ready · ad9a2514-ebfe-4d34-ad8e-be31f67ae1e4"
+    },
+    {
+      "recording_seconds": 16.834,
+      "at": "2026-11-29T23:22:17.172628662+08:00",
+      "event": "eligible readout · template · 三者险300万1700元，合计1700元。"
+    },
+    {
+      "recording_seconds": 17.015,
+      "at": "2026-11-29T23:22:17.353551297+08:00",
+      "event": "Xiaocui · 保费给您计算好了，"
+    },
+    {
+      "recording_seconds": 18.177,
+      "at": "2026-11-29T23:22:18.515863297+08:00",
+      "event": "Xiaocui · 三者险300万1700元，合计1700元。"
+    },
+    {
+      "recording_seconds": 21.614,
+      "at": "2026-11-29T23:22:21.952424297+08:00",
+      "event": "Xiaocui · 您看这个方案可以吗？"
+    },
+    {
+      "recording_seconds": 23.414,
+      "at": "2026-11-29T23:22:23.752880713+08:00",
+      "event": "playback completed · item_9 · 保费给您计算好了，三者险300万1700元，合计1700元。您看这个方案可以吗？"
+    },
+    {
+      "recording_seconds": 31.438,
+      "at": "2026-11-29T23:22:31.777+08:00",
+      "event": "ASR · 谢谢。"
+    },
+    {
+      "recording_seconds": 32.121,
+      "at": "2026-11-29T23:22:32.460+08:00",
+      "event": "ASR · 谢谢，再见。"
+    },
+    {
+      "recording_seconds": 32.283,
+      "at": "2026-11-29T23:22:32.622+08:00",
+      "event": "ASR · 谢谢，再见。"
+    },
+    {
+      "recording_seconds": 32.648,
+      "at": "2026-11-29T23:22:32.986888379+08:00",
+      "event": "Xiaocui · 行，再见。"
+    }
+  ]
+}

@@ -28,9 +28,9 @@ import (
 // later segment of an answer gets three times the wait, as the same-vendor
 // hedge gives it: it is synthesized under cover of audio already playing.
 //
-// Primary's own hedging (HedgeTTSPool) is inside it and unchanged: by the time
-// this asks the second vendor, primary has already asked both of its
-// connections. The second vendor's session is opened with the primary's and
+// The engine can shorten this head start for a late first segment. This
+// leaves the primary's own hedge admission and account budgets intact.
+// The second vendor's session is opened with the primary's and
 // kept for the call; a session that cannot be opened on it is a session
 // without the fallback, not a failed one. The sample rate is primary's; the
 // second vendor is opened at the same rate.
@@ -93,12 +93,13 @@ type fallbackStream struct {
 	ctx  context.Context
 	opts TTSOptions
 
-	mu      sync.Mutex
-	primary TTSStream
-	second  TTSStream
-	busy    bool // the second vendor is still on a segment it lost
-	opening bool
-	closed  bool
+	mu          sync.Mutex
+	primary     TTSStream
+	second      TTSStream
+	busy        bool // the second vendor is still on a segment it lost
+	opening     bool
+	openingDone chan struct{}
+	closed      bool
 	// spoke counts segments the second vendor spoke, for the log at close.
 	asked, spoke int
 }
@@ -110,12 +111,16 @@ func (s *fallbackStream) openSecond() {
 		return
 	}
 	s.opening = true
+	done := make(chan struct{})
+	s.openingDone = done
 	s.mu.Unlock()
 	go func() {
 		st, err := s.tts.second.Open(s.ctx, s.opts)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.opening = false
+		s.openingDone = nil
+		defer close(done)
 		if err != nil || s.closed {
 			if err != nil {
 				s.tts.log.Warn("tts fallback: the second vendor could not be opened; this session has no fallback",
@@ -183,53 +188,80 @@ func (s *fallbackStream) takeSecond() TTSStream {
 	return s.second
 }
 
+type fallbackByKey struct{}
+
+// WithFallbackBy bounds the head start given to the primary for urgent
+// speech. It never expires the synthesis or cancels an answer in flight.
+func WithFallbackBy(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, fallbackByKey{}, at)
+}
+
 func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TTSChunk, error) {
 	wait := s.tts.wait
 	if !IsUrgent(ctx) {
 		wait *= laterSegmentPatience
+	} else if at, ok := ctx.Value(fallbackByKey{}).(time.Time); ok && !at.IsZero() {
+		wait = max(0, min(wait, time.Until(at)))
 	}
 	s.mu.Lock()
 	hasSecond := s.second != nil && !s.busy
+	opening := s.openingDone
 	s.mu.Unlock()
-	if !hasSecond {
+	if !hasSecond && opening == nil {
 		// No second vendor this segment (none yet, or it is still on a
 		// segment it lost): the primary alone, as before.
 		s.openSecond()
 		return s.primary.Synthesize(ctx, text)
 	}
 	pctx, pcancel := context.WithCancel(ctx)
-	pch, err := s.primary.Synthesize(pctx, text)
-	if err != nil {
-		pcancel()
-		// Failed before it began: the second vendor is the request itself.
-		second := s.takeSecond()
-		if second == nil {
-			return nil, err
-		}
-		s.tts.log.Warn("tts fallback: the primary failed the segment; asking the second vendor", "err", err)
-		return s.speakOn(ctx, second, text, time.Now()), nil
-	}
-	out := make(chan TTSChunk, 64)
 	began := time.Now()
+	timer := time.NewTimer(wait)
+	// Starting a segment can wait on a connection's previous work or a
+	// reconnect. Count that wait too: the fallback deadline must not start
+	// only after Synthesize returns its audio channel.
+	primaryStart := make(chan ttsStarted, 1)
+	go func() {
+		ch, err := s.primary.Synthesize(pctx, text)
+		primaryStart <- ttsStarted{ch: ch, err: err}
+	}()
+	out := make(chan TTSChunk, 64)
 	go func() {
 		defer close(out)
-		timer := time.NewTimer(wait)
 		defer timer.Stop()
+		var pch <-chan TTSChunk
+		var pstart <-chan ttsStarted = primaryStart
+		// A losing primary may still be inside Synthesize. Cancel it now,
+		// then drain its eventual channel so its connection can be reused.
+		stopPrimary := func() {
+			pcancel()
+			ch, start := pch, pstart
+			pch, pstart = nil, nil
+			go func() {
+				if start != nil {
+					ch = (<-start).ch
+				}
+				if ch != nil {
+					drainTTS(ch)
+				}
+			}()
+		}
 		var sch <-chan TTSChunk
 		var sstart chan ttsStarted // the second vendor's Synthesize, when asked
 		var scancel context.CancelFunc
 		var second TTSStream
+		asked := false
 		// ask puts the segment to the second vendor, once, in the background:
 		// its Synthesize returns when the vendor has answered the request,
 		// which is a round trip, and the primary's audio must not wait on it.
 		ask := func(why string) {
-			if second != nil {
+			if asked {
 				return
 			}
 			second = s.takeSecond()
 			if second == nil {
 				return
 			}
+			asked = true
 			var sctx context.Context
 			sctx, scancel = context.WithCancel(ctx)
 			sstart = make(chan ttsStarted, 1)
@@ -260,24 +292,63 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 				s.release()
 			}()
 		}
+		// The first segment can arrive before the second connection opens.
+		// Only a failed primary waits for the dial already in flight. A
+		// successful first chunk always wins immediately. No retry after PCM.
+		onFailure := func() {
+			if !asked && opening != nil {
+				select {
+				case <-opening:
+				case <-ctx.Done():
+					return
+				case <-time.After(350 * time.Millisecond):
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
+			ask("the primary failed the segment")
+		}
 		var pErr error
 		for {
 			select {
 			case <-ctx.Done():
-				pcancel()
+				stopPrimary()
 				finish()
 				return
 			case <-timer.C:
 				ask("no audio from the primary yet")
+			case st := <-pstart:
+				pstart = nil
+				if st.err != nil {
+					pcancel()
+					pErr = st.err
+					onFailure()
+					if ctx.Err() != nil {
+						finish()
+						return
+					}
+					if second == nil {
+						select {
+						case out <- TTSChunk{Err: pErr}:
+						case <-ctx.Done():
+						}
+						return
+					}
+					continue
+				}
+				pch = st.ch
 			case st := <-sstart:
 				sstart = nil
 				if st.err != nil {
 					if ctx.Err() == nil {
 						s.tts.log.Warn("tts fallback: the second vendor refused the segment", "err", st.err)
 					}
+					scancel()
 					s.release()
 					second, scancel = nil, nil
-					if pch == nil {
+					if pch == nil && pstart == nil {
 						pcancel()
 						if pErr != nil {
 							select {
@@ -310,8 +381,13 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 				}
 				if c.Err != nil {
 					pErr = c.Err
+					stopPrimary()
 					if second == nil {
-						ask("the primary failed the segment")
+						onFailure()
+						if ctx.Err() != nil {
+							finish()
+							return
+						}
 						if second == nil {
 							pcancel()
 							select {
@@ -321,7 +397,6 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 							return
 						}
 					}
-					pch = nil
 					continue
 				}
 				// The primary spoke. The second vendor, if asked, is dropped.
@@ -333,9 +408,9 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 					if c.Err != nil {
 						s.tts.log.Warn("tts fallback: the second vendor failed the segment", "err", c.Err)
 					}
-					s.release()
-					second, sch = nil, nil
-					if pch == nil {
+					finish()
+					second, sch, scancel = nil, nil, nil
+					if pch == nil && pstart == nil {
 						// Both are gone.
 						pcancel()
 						if pErr != nil {
@@ -350,8 +425,7 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 				}
 				// The second vendor spoke first. The primary is abandoned for
 				// this segment; it resynchronizes itself.
-				pcancel()
-				go drainTTS(pch)
+				stopPrimary()
 				s.mu.Lock()
 				s.spoke++
 				s.mu.Unlock()
@@ -363,36 +437,6 @@ func (s *fallbackStream) Synthesize(ctx context.Context, text string) (<-chan TT
 		}
 	}()
 	return out, nil
-}
-
-// speakOn is the segment on the second vendor alone.
-func (s *fallbackStream) speakOn(ctx context.Context, second TTSStream, text string, began time.Time) <-chan TTSChunk {
-	sctx, cancel := context.WithCancel(ctx)
-	ch, err := second.Synthesize(sctx, text)
-	out := make(chan TTSChunk, 64)
-	if err != nil {
-		cancel()
-		s.release()
-		out <- TTSChunk{Err: err}
-		close(out)
-		return out
-	}
-	go func() {
-		defer close(out)
-		for c := range ch {
-			select {
-			case out <- c:
-			case <-ctx.Done():
-				cancel()
-				go drainTTS(ch)
-				s.release()
-				return
-			}
-		}
-		cancel()
-		s.release()
-	}()
-	return out
 }
 
 // relay passes first and the rest of ch to out, and runs done at the end.

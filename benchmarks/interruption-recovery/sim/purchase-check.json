@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "purchase-check",
+  "language": "zh-CN",
+  "persona": "你是车主，想了解投保流程，开头已经问了怎么买，脚本会替你再确认一次。听完说明后只在电话里咨询。先让对方按默认方案报总价，再比较三者险三百万和四百万，其他不变。对方要求确认就说没有其他调整。听到两个价格后，问一句对方叫什么，再明确选三百万，不重复险种名称。接着问医保外用药怎么选，确认三项都按共享保额加上并重新报价。然后就车损、免赔额、玻璃、剐蹭、异地报案、拍照、送修、定损、过户、发票、道路救援、续保、交强险、涉水、赔付进度、保单补发等自然追问，一次只问一个简短问题。不下单，不要求发链接或加好友，不给出个人信息。",
+  "goal": "先弄清购买步骤，再比较并选定一个保额，问清加保后的总价，继续咨询二十五个不同的车险问题。",
+  "greeting": "那后面怎么购买？",
+  "actions": [
+    {
+      "id": "clarify-purchase",
+      "trigger": "connected",
+      "occurrence": 1,
+      "after_ms": 17700,
+      "require_remote_speaking": false,
+      "kind": "speak",
+      "text": "我说怎么购买。",
+      "max_hold_ms": 5000
+    }
+  ],
+  "facts": {},
+  "max_duration_ms": 300000,
+  "max_remote_turns": 80,
+  "answer_delay_ms": 700,
+  "idle_timeout_ms": 30000,
+  "ordinary_reply_quiet_ms": 2700,
+  "hangup_after_goal": false,
+  "retain_audio": false,
+  "retain_transcript": true,
+  "expected_outcome": "conversation"
+}

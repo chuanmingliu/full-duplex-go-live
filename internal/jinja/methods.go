@@ -2,6 +2,7 @@ package jinja
 
 import (
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"unicode"
@@ -265,6 +266,16 @@ func init() {
 		"safe": func(v any, _ []any, _ map[string]any, _ int) (any, error) { return v, nil },
 	}
 	filters["d"] = filters["default"]
+	filters["random"] = func(v any, _ []any, _ map[string]any, pos int) (any, error) {
+		items, err := iterate(v, pos)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return undefined{}, nil
+		}
+		return items[rand.IntN(len(items))], nil
+	}
 	filters["count"] = filters["length"]
 
 	compareTest := func(op string) testFunc {

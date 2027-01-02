@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -136,7 +137,7 @@ func HedgeTTSPool(inner TTS, copies, rpm int, after time.Duration, pool TTSPool,
 		after = 0
 	}
 	h := &hedgedTTS{inner: inner, log: log, after: after, budget: ttsBudgetFor(inner.Name(), rpm)}
-	if p, ok := inner.(Pooled); ok && p.Accounts() > 1 {
+	if p, ok := inner.(Pooled); ok && p.Accounts() > 0 {
 		h.accounts, h.pool = p.Accounts(), pool
 		if h.pool.After < 0 {
 			h.pool.After = 0
@@ -172,18 +173,20 @@ func (h *hedgedTTS) apart(a, b *ttsSlot) bool {
 	return h.accounts > 1 && a != nil && b != nil && accountOf(a) != accountOf(b)
 }
 
-// account is the count of one account's requests over the last minute; nil
-// when there is one account or no limit, and a nil count has room for anything.
+// account is the count of one account's requests over the last minute. A nil
+// count means no known limit; optional background synthesis then declines.
 func (h *hedgedTTS) account(n int) *rpmBudget {
-	if h.accounts < 2 {
+	if h.accounts < 1 {
 		return nil
 	}
 	limit := h.limitOf(n)
 	if limit <= 0 {
 		return nil
 	}
-	return ttsBudgetFor(h.inner.Name()+"#"+strconv.Itoa(n), limit)
+	return ttsBudgetFor(h.accountKey(n), limit)
 }
+
+func accountNumber(n int) string { return strconv.Itoa(n) }
 
 // limitOf is how many requests a minute account n is trusted with; 0 is no
 // limit.
@@ -214,7 +217,15 @@ func (h *hedgedTTS) room(primary, spare *ttsSlot) bool {
 	if h.apart(primary, spare) {
 		return h.account(accountOf(spare)).spend(1, false)
 	}
-	return h.budget.spend(1, false)
+	// A refused lane can cause both connections to land on one key.
+	// In a pool, honour that key's limit as well as the hedge budget.
+	if (h.accounts > 1 && h.account(accountOf(spare)).full()) || !h.budget.spend(1, false) {
+		return false
+	}
+	// Same-account hedge admission retains its existing additions budget, but
+	// background work also needs the account's complete usage count.
+	h.account(accountOf(spare)).spend(1, true)
+	return true
 }
 
 // laterSegmentPatience is how many times longer than an urgent segment a
@@ -315,12 +326,11 @@ func (b *rpmBudget) full() bool {
 func (h *hedgedTTS) Name() string { return h.inner.Name() }
 
 func (h *hedgedTTS) Open(ctx context.Context, opts TTSOptions) (TTSStream, error) {
-	first, err := h.inner.Open(ctx, opts)
+	first, err := h.openForeground(ctx, opts, -1)
 	if err != nil {
 		return nil, err
 	}
 	s := &hedgedTTSStream{tts: h, ctx: ctx, opts: opts, primary: &ttsSlot{stream: first}}
-	h.made(s.primary)
 	s.openSpare()
 	return s, nil
 }
@@ -343,6 +353,11 @@ type hedgedTTSStream struct {
 	closed  bool
 }
 
+func (h *hedgedTTS) resting(n int) bool {
+	p, ok := h.inner.(interface{ AccountResting(int) bool })
+	return ok && p.AccountResting(n)
+}
+
 // openSpare dials the second connection in the background.
 func (s *hedgedTTSStream) openSpare() {
 	s.mu.Lock()
@@ -354,7 +369,17 @@ func (s *hedgedTTSStream) openSpare() {
 	// after the first's; the provider gives another if that one is resting.
 	octx, want := s.ctx, accountOf(s.primary)
 	if s.tts.accounts > 1 {
-		want = (want + 1) % s.tts.accounts
+		first := want
+		for {
+			want = (want + 1) % s.tts.accounts
+			if want == first {
+				s.mu.Unlock()
+				return
+			}
+			if !s.tts.resting(want) {
+				break
+			}
+		}
 		octx = WithLane(s.ctx, want)
 		if !s.tts.account(want).spend(1, false) {
 			s.mu.Unlock()
@@ -365,11 +390,13 @@ func (s *hedgedTTSStream) openSpare() {
 		// asked for again when the next first segment comes due.
 		s.mu.Unlock()
 		return
+	} else {
+		s.tts.account(want).spend(1, true)
 	}
 	s.opening = true
 	s.mu.Unlock()
 	go func() {
-		stream, err := s.tts.inner.Open(octx, s.opts)
+		stream, err := s.tts.openForeground(octx, s.opts, want)
 		s.mu.Lock()
 		s.opening = false
 		if err != nil || s.closed {
@@ -436,8 +463,9 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 	s.mu.Lock()
 	primary, spare := s.primary, s.spare
 	apart := s.tts.apart(primary, spare)
-	if apart && !spare.busy.Load() && s.tts.account(accountOf(primary)).full() &&
-		(!s.tts.account(accountOf(spare)).full() || s.tts.roomier(accountOf(spare), accountOf(primary))) {
+	if apart && !spare.busy.Load() && !s.tts.resting(accountOf(spare)) &&
+		(s.tts.resting(accountOf(primary)) || (s.tts.account(accountOf(primary)).full() &&
+			(!s.tts.account(accountOf(spare)).full() || s.tts.roomier(accountOf(spare), accountOf(primary))))) {
 		// This account has had its minute's worth. The segment goes to the
 		// other if that one has not — or, if both have, when the other is the
 		// one that can take more: a count kept here is a belief, and the
@@ -449,6 +477,12 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 			"to_account", accountOf(primary)+1)
 	}
 	s.mu.Unlock()
+	// A real refusal is stronger evidence than a local request estimate.
+	// Keep the slot available after cooldown without reopening it early.
+	if spare != nil && s.tts.resting(accountOf(spare)) {
+		s.tts.made(primary)
+		return primary.stream.Synthesize(ctx, text)
+	}
 	wait, hedged := s.tts.hedgeDelay(IsUrgent(ctx), apart)
 	if hedged && spare == nil {
 		s.openSpare()
@@ -485,12 +519,14 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 
 	primary.busy.Store(true)
 	slots := [2]*ttsSlot{primary, spare}
+	var contexts [2]context.Context
 	var cancels [2]context.CancelFunc
 	var started [2]chan ttsStarted
 	// ask puts the segment to one connection. After the first call it is only
 	// ever called from the goroutine below.
 	ask := func(n int) {
 		cctx, cancel := context.WithCancel(ctx)
+		contexts[n] = cctx
 		cancels[n] = cancel
 		res := make(chan ttsStarted, 1)
 		started[n] = res
@@ -518,6 +554,13 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 		var broken [2]bool
 		out2 := [2]bool{false, !both}
 		var lastErr error
+		// A queued synthesis can return its cancellation before sending any
+		// request. That leaves the connection healthy. An unrelated transport
+		// error still breaks it, even if cancellation happened at the same time.
+		connectionFailed := func(n int, err error) bool {
+			ctxErr := contexts[n].Err()
+			return err != nil && (ctxErr == nil || !errors.Is(err, ctxErr))
+		}
 
 		var patience <-chan time.Time
 		if wait > 0 {
@@ -565,7 +608,7 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 			go func() {
 				if wait != nil {
 					st := <-wait
-					ch, bad = st.ch, bad || st.err != nil
+					ch, bad = st.ch, bad || connectionFailed(n, st.err)
 				}
 				if ch != nil {
 					drainTTS(ch)
@@ -593,18 +636,24 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 			case st := <-waiting[0]:
 				waiting[0] = nil
 				if st.err != nil {
-					lastErr, broken[0] = st.err, true
-					s.refused(slots[0], apart)
+					lastErr, broken[0] = st.err, connectionFailed(0, st.err)
+					if broken[0] {
+						s.refused(slots[0], apart)
+					}
 					leave(0)
-					second("the first connection failed", true)
+					if broken[0] {
+						second("the first connection failed", true)
+					}
 				} else {
 					audio[0] = st.ch
 				}
 			case st := <-waiting[1]:
 				waiting[1] = nil
 				if st.err != nil {
-					lastErr, broken[1] = st.err, true
-					s.refused(slots[1], apart)
+					lastErr, broken[1] = st.err, connectionFailed(1, st.err)
+					if broken[1] {
+						s.refused(slots[1], apart)
+					}
 					leave(1)
 				} else {
 					audio[1] = st.ch
@@ -614,11 +663,13 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 					winner, first = 0, c
 				} else {
 					if c.Err != nil {
-						lastErr, broken[0] = c.Err, true
-						s.refused(slots[0], apart)
+						lastErr, broken[0] = c.Err, connectionFailed(0, c.Err)
+						if broken[0] {
+							s.refused(slots[0], apart)
+						}
 					}
 					leave(0)
-					if c.Err != nil {
+					if broken[0] {
 						second("the first connection failed", true)
 					}
 				}
@@ -627,8 +678,10 @@ func (s *hedgedTTSStream) Synthesize(ctx context.Context, text string) (<-chan T
 					winner, first = 1, c
 				} else {
 					if c.Err != nil {
-						lastErr, broken[1] = c.Err, true
-						s.refused(slots[1], apart)
+						lastErr, broken[1] = c.Err, connectionFailed(1, c.Err)
+						if broken[1] {
+							s.refused(slots[1], apart)
+						}
 					}
 					leave(1)
 				}
