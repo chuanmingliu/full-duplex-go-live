@@ -44,3 +44,20 @@ func TestExplicitMedicalRevisionRequiresQuoteTool(t *testing.T) {
 		t.Fatal("pending state allows waiting claim")
 	}
 }
+
+func TestInterruptionLimitQuestionKeepsQuote(t *testing.T) {
+	e := confirmationEngine()
+	for _, tc := range []struct {
+		text     string
+		question bool
+	}{
+		{"喂，诶，哎，只能两百吗？", true}, {"三者险只能保到400万吗？", true}, {"乘客险的保额只有两万这一档吗？", true},
+		{"只能两百吗？给我算四百万。", false}, {"三者险调到三百万。", false}, {"按两百万报价。", false}, {"只有两个问题吗？", false}, {"只保两百万。", false},
+	} {
+		req := provider.LLMRequest{Tools: []json.RawMessage{json.RawMessage(`{}`)}, ToolChoice: "auto"}
+		e.applyQuoteTurnPolicy(&Turn{Transcript: tc.text}, &req)
+		if tc.question != (len(req.Tools) == 0) || (tc.question && (req.ToolChoice != nil || len(req.Messages) == 0)) {
+			t.Errorf("unexpected tool access for %q", tc.text)
+		}
+	}
+}

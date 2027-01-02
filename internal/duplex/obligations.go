@@ -480,6 +480,32 @@ func (e *Engine) enqueueSpeech(cp live.InterruptionContext) {
 	e.log.Info("turn: obligation queued", "source", cp.ItemID, "depth", len(q.stack))
 }
 
+// An interrupted retry may only have generated the first few words of the
+// previous unfinished answer. Keep the longer continuation only while the
+// new playback and draft still agree with it. A rewrite wins on divergence.
+func retainRetryTail(previous live.InterruptionContext, next *live.InterruptionContext, novel string) {
+	if previous.Request != next.Request {
+		return
+	}
+	rest, ok := afterSpoken(previous.Segment+" "+previous.Draft, novel)
+	if !ok {
+		return
+	}
+	tail, ok := afterSpoken(rest, next.Segment)
+	if !ok {
+		return
+	}
+	if extra, matches := afterSpoken(tail, next.Draft); !matches || extra == "" {
+		return
+	}
+	if novel == "" && next.Segment == "" {
+		// Inference was interrupted before a new segment reached the player.
+		next.Segment, next.Draft = previous.Segment, previous.Draft
+		return
+	}
+	next.Draft = excerpt(tail, 256, false)
+}
+
 func (o *speechObligation) advance(cp live.InterruptionContext) {
 	if cp.Segment != "" || cp.Draft != "" || cp.Completed != "" {
 		// Count interrupted speech, not an interruption during inference.
@@ -491,6 +517,7 @@ func (o *speechObligation) advance(cp live.InterruptionContext) {
 		} else if cp.Segment != "" || cp.Completed != "" {
 			o.stalls++
 		}
+		retainRetryTail(o.checkpoint, &cp, novel)
 		cp.Completed = excerpt(heard+novel, 320, true)
 		o.checkpoint = cp
 	}

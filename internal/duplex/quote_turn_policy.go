@@ -119,6 +119,10 @@ var quoteApproval = regexp.MustCompile(`^(?:(?:嗯|呃|对|好)[，。！!、 ]*
 const holidayRider = "假日三者翻倍险"
 const coverageAnswer = "回答来电人问的保额或赔付上限。依据刚谈到的险种和待确认方案逐项说明；保费是价格，保额是责任限额。勿把不同责任的限额相加并承诺一次事故的赔付。若险种不明确先问指哪项。保留待确认方案，本轮不登记、不确认、不计算。"
 
+// A question about available limits is not an instruction to change the
+// pending quote. Match the entire utterance so a second request still wins.
+var limitChoiceQuestion = regexp.MustCompile(`^(?:喂|诶|哎|哦|嗯|那|啊|请问|这个)*(?:三者险?|第三者责任险|车损险|司机险|乘客险|座位险|驾乘险|医保外用药险?)?(?:的)?(?:保额|额度|限额)?(?:只能|只有|就只有|就只能)(?:选|保|买|到|保到|选到)?[0-9一二两三四五六七八九十百千万]+(?:这(?:一)?档)?(?:吗|嘛|么|啊|呀)$`)
+
 var coverageLimitQuestion = regexp.MustCompile(`(?:最高|最多)(?:可以|能|可)?(?:赔付|赔偿|赔|报销)(?:到)?多少|^(?:嗯|哦|那)?(?:不是保费(?:那|这个)?是)?保额(?:吧|呢|啊|是多少|是多少呢)?$`)
 var holidaySubject = regexp.MustCompile(`^(?:那个|还有那个)?(?:节假日翻倍(?:险)?|假日三者翻倍险)$`)
 var addedPriceQuestion = regexp.MustCompile(`^(?:嗯|那|你|给我|您|加)*(?:加完|加上)(?:的)?(?:价格|保费)(?:怎么了|多少|呢|怎么算)?$`)
@@ -158,6 +162,13 @@ func (e *Engine) offersHolidayRider() bool {
 }
 
 func (e *Engine) applyQuoteTurnPolicy(turn *Turn, req *provider.LLMRequest) {
+	if e.quoteConversation() && turn.waitingTask == "" && !turn.Scripted && turn.questionPrefix == "" &&
+		limitChoiceQuestion.MatchString(NormalizePhrase(turn.Transcript)) {
+		req.Tools, req.ToolChoice, req.ParallelToolCalls = nil, nil, nil
+		req.Messages = append(req.Messages, provider.Message{Role: provider.RoleSystem, Content: "来电人只问保额是否有其他档位。根据当前险种和可选档位直接回答，险种不明再简短澄清。不要改方案、发起比较或报价。"})
+		return
+	}
+
 	if !e.confirmsQuoteRevisions() || !e.hasQuotedSelection() || turn.waitingTask != "" || turn.Transcript == "" {
 		return
 	}
